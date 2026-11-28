@@ -125,14 +125,14 @@ export const verifyPlannerStrategies: <Event extends { readonly _tag: PropertyKe
 
 export const openWithRuntimeStrategy = (
   machine: Machine.Machine.Any,
-  strategy: "generic" | "compiled",
+  strategy: Process.LocalPlannerStrategy,
   ...args: ReadonlyArray<unknown>
 ): Effect.Effect<Machine.MachineRef<any, any, any, any>, unknown> =>
   Process.startWithRuntimeStrategyForTesting(machine, strategy, ...args) as any
 
 export const prepareWithRuntimeStrategy = (
   machine: Machine.Machine.Any,
-  strategy: "generic" | "compiled"
+  strategy: Process.LocalPlannerStrategy
 ): Effect.Effect<
   {
     readonly emissions: import("effect/Stream").Stream<unknown>
@@ -145,14 +145,14 @@ export const prepareWithRuntimeStrategy = (
 export const resumeWithRuntimeStrategy = (
   machine: Machine.Machine.Any,
   snapshot: Machine.Machine.Snapshot<any>,
-  strategy: "generic" | "compiled"
+  strategy: Process.LocalPlannerStrategy
 ): Effect.Effect<Machine.MachineRef<any, any, any, any>, unknown> =>
   Process.resumeWithRuntimeStrategyForTesting(machine, snapshot, strategy) as any
 
 export const prepareResumedWithRuntimeStrategy = (
   machine: Machine.Machine.Any,
   snapshot: Machine.Machine.Snapshot<any>,
-  strategy: "generic" | "compiled"
+  strategy: Process.LocalPlannerStrategy
 ): Effect.Effect<
   {
     readonly inspection: import("effect/Stream").Stream<LocalMachine.Inspection.Event>

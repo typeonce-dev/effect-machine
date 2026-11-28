@@ -467,7 +467,7 @@ export const make = <R>(options: Options<R>): Effect.Effect<ClusterInstance<R>, 
           refuseLocal("sendTo") :
           Effect.flatMap(runningChild(child), (target) =>
             target === undefined ? Effect.void : Effect.flatMap(
-              Effect.orDie(target.protocol.decode(event)),
+              target.protocol.decodeEvent(event),
               (decoded) => dispatchToChild(target, "deliver", decoded)
             )),
       stop: (child) =>
@@ -761,9 +761,7 @@ export const make = <R>(options: Options<R>): Effect.Effect<ClusterInstance<R>, 
       const parent = options.children?.parent
       const last = planned.steps.at(-1)
       if (parent === undefined || options.children?.snapshots !== true || last === undefined) return []
-      // Only microsteps tell whether a step changed anything, so only a parent
-      // that takes the snapshots reads them.
-      const moved = base._tag === "Absent" || last.microsteps.length > 0
+      const moved = base._tag === "Absent" || last.planned
       return !moved || last.exit !== undefined
         ? []
         : [{ target: parent, tag: "snapshot", payload: { entityId: address.entityId, snapshot } }]

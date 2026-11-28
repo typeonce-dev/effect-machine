@@ -359,7 +359,7 @@ describe("ClusterMachine", () => {
   it("runs work that acts on the child machine of its state, and refuses work on a child address", () => {
     const Quiet = Machine.child("quiet", quiet)
     expect(Machine.sendTo(Quiet, { _tag: "Start" })).type.toBe<
-      Effect.Effect<void, Machine.StoppedError, Machine.ChildMachineRuntime>
+      Effect.Effect<void, Machine.StoppedError | Machine.MachineSchemaDecodeError, Machine.ChildMachineRuntime>
     >()
     expect(Machine.stopChild(Quiet)).type.toBe<Effect.Effect<void, never, Machine.ChildMachineRuntime>>()
     expect(Machine.stopChild(address)).type.toBe<Effect.Effect<void, never, Machine.MachineRuntime>>()

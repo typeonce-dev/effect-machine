@@ -17,6 +17,7 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import type * as Take from "effect/Take"
 import type { Inspection } from "../../LocalMachine.js"
+import type { MachineTarget } from "../../Machine.js"
 import { type ChildSelector } from "./childRegistry.js"
 import { MachineSchemaDecodeError, StoppedError } from "./errors.js"
 import * as InspectionRuntime from "./inspectionRuntime.js"
@@ -35,7 +36,10 @@ import {
   type CompiledProcessInitial,
   decodeDelivered,
   decodeSent,
+  type Deliverable,
   deliverEvent,
+  deliverFromProcess,
+  deliverMachineTarget,
   type EmissionRuntime,
   EmissionsClosed,
   type EventDecoder,
@@ -52,7 +56,6 @@ import {
   messageCausation,
   messageEvent,
   noInspectInitial,
-  noParentSend,
   notifyActiveSnapshot,
   offerCompactMailbox,
   offerProcessMailbox,
@@ -69,7 +72,6 @@ import {
   receiveProcessMailbox,
   RefusedEvent,
   type RuntimeSnapshot,
-  sendEndpoint,
   sendMachineTarget,
   sentOf,
   snapshotObserver,
@@ -91,12 +93,14 @@ type CompiledLifecycle = "Active" | "TerminationRequested" | "Completed"
 type CompiledRunState = "Initializing" | "Idle" | "Draining"
 
 /**
- * The endpoint of a compiled process: what its work, its children and its
- * parent send to. It delivers, so a refused event fails the machine when it is
- * planned. Prototype getters and methods keep an endpoint to one reference
- * slot with no eager `stop` Effect or closure.
+ * The endpoint of a local process: what its work, its children, and its parent
+ * see as `self` or `parent`. Caller-awaited `send` and `sendInspected` reject
+ * events refused by the machine's schema and keep the machine running, while
+ * `[deliverEvent]` delivers transition commands and internal work reports.
+ * Prototype getters and methods keep an endpoint to one reference slot with no
+ * eager `stop` Effect or closure.
  */
-class CompiledAddress implements ProcessEndpoint<unknown> {
+class CompiledAddress implements ProcessEndpoint<unknown>, Deliverable {
   constructor(private readonly process: LocalProcess) {}
   get id(): string {
     return this.process.id
@@ -110,15 +114,28 @@ class CompiledAddress implements ProcessEndpoint<unknown> {
   get stop(): Effect.Effect<void> {
     return Effect.suspend(() => this.process.stopFromProcess())
   }
-  send(event: unknown): Effect.Effect<void, StoppedError> {
-    return this.process.deliver(event, undefined, undefined)
+  send(event: unknown): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+    return this.process.send(event)
   }
   sendInspected(
     event: unknown,
     source: Inspection.Subject | undefined,
     causedBy: Inspection.Causation | undefined
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+    return this.process.sendPublic(event, source, causedBy)
+  }
+  [deliverEvent](
+    event: unknown,
+    source: Inspection.Subject | undefined,
+    causedBy: Inspection.Causation | undefined
   ): Effect.Effect<void, StoppedError> {
     return this.process.deliver(event, source, causedBy)
+  }
+  [deliverFromProcess](
+    target: MachineTarget<unknown> | ChildSelector,
+    event: unknown
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+    return this.process.deliverTo(target, event)
   }
 }
 
@@ -139,8 +156,8 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     event: unknown,
     source: Inspection.Subject | undefined,
     causedBy: Inspection.Causation | undefined
-  ): Effect.Effect<void, StoppedError> {
-    return this.deliver(event, source, causedBy)
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+    return this.sendPublic(event, source, causedBy)
   }
   [deliverEvent](
     event: unknown,
@@ -209,7 +226,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     this.externalEmissions = options.emissions
     this.send = inspector === undefined
       ? (event) => this.offerMessage(event, "Sent")
-      : (event) => this.sendPublic(event)
+      : (event) => this.sendPublic(event, undefined, undefined)
     this.address = new CompiledAddress(this)
   }
 
@@ -321,18 +338,12 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     const childless = this.childless
     if (!childless) this.childRuntime = this.makeChildRuntime()
     const parent = this.options.parent
-    const sendParent = this.options.sendParent ?? (parent === undefined
-      ? noParentSend
-      : this.inspector === undefined
-      ? (event: unknown) => parent.send(event)
-      : (event: unknown) => sendEndpoint(parent, event, this.inspectionSubject, this.causation()))
     this.processScope = {
       self: this.address,
       parent,
       spawn: this.childRuntime.spawn,
-      sendParent,
       emit: (event) => this.emitEvent(event),
-      sendTo: ((target: unknown, event: unknown) =>
+      sendTo: (target: unknown, event: unknown) =>
         isMachineTarget(target)
           ? this.inspector === undefined
             ? sendMachineTarget(target, event, undefined, undefined)
@@ -342,7 +353,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
             event,
             this.inspectionSubject,
             this.causation()
-          )) as ProcessInitialContext<unknown>["sendTo"],
+          ),
       stopChild: this.childRuntime.stop,
       failCause: (cause: Cause.Cause<unknown>) => this.failCause(cause),
       inspectInitial: this.inspector === undefined
@@ -393,18 +404,12 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
       self.publishCreated()
       if (!self.childless) self.childRuntime = self.makeChildRuntime()
       const parent = self.options.parent
-      const sendParent = self.options.sendParent ?? (parent === undefined
-        ? noParentSend
-        : self.inspector === undefined
-        ? (event: unknown) => parent.send(event)
-        : (event: unknown) => sendEndpoint(parent, event, self.inspectionSubject, self.causation()))
       self.processScope = {
         self: self.address,
         parent,
         spawn: self.childRuntime.spawn,
-        sendParent,
         emit: (event) => self.emitEvent(event),
-        sendTo: ((target: unknown, event: unknown) =>
+        sendTo: (target: unknown, event: unknown) =>
           isMachineTarget(target)
             ? self.inspector === undefined
               ? sendMachineTarget(target, event, undefined, undefined)
@@ -414,7 +419,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
               event,
               self.inspectionSubject,
               self.causation()
-            )) as ProcessInitialContext<unknown>["sendTo"],
+            ),
         stopChild: self.childRuntime.stop,
         failCause: (cause: Cause.Cause<unknown>) => self.failCause(cause),
         inspectInitial: self.inspector === undefined
@@ -578,21 +583,42 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
   }
 
   /**
-   * A public `send`: an event that the schema refuses is rejected, and the
-   * machine keeps running. A machine that has ended rejects first.
+   * A caller-awaited `send`: an event that the schema refuses is rejected, and
+   * the machine keeps running. A machine that has ended rejects first.
    */
-  private sendPublic(event: unknown): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+  sendPublic(
+    event: unknown,
+    source: Inspection.Subject | undefined,
+    causedBy: Inspection.Causation | undefined
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
     if (this.inspector === undefined) return this.offerMessage(event, "Sent")
     return Effect.suspend((): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> => {
       if (this.mailbox.closed || this.lifecycle !== "Active") return Effect.fail(new StoppedError())
       const decoded = decodeSent(this.decodeEvent, event)
       return decoded._tag === "Rejected"
         ? Effect.fail(decoded.error)
-        : this.offerEvent(decoded.event, undefined, undefined, undefined, event)
+        : this.offerEvent(decoded.event, source, causedBy, undefined, event)
     })
   }
 
-  /** A delivery from work, a child, a parent or a command of another machine. */
+  /** Delivers a transition command from this process to a target or child. */
+  deliverTo(
+    target: MachineTarget<unknown> | ChildSelector,
+    event: unknown
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+    return isMachineTarget(target)
+      ? this.inspector === undefined
+        ? deliverMachineTarget(target, event, undefined, undefined)
+        : deliverMachineTarget(target, event, this.inspectionSubject, this.causation())
+      : this.childRuntime.deliverTo(
+        target,
+        event,
+        this.inspectionSubject,
+        this.causation()
+      )
+  }
+
+  /** A transition-command or internal-work delivery. */
   deliver(
     event: unknown,
     source: Inspection.Subject | undefined,

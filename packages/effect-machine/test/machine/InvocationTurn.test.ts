@@ -82,7 +82,7 @@ const makeHostMachine = (started: Array<string>, release: Deferred.Deferred<void
 const leafPath = (snapshot: Machine.RuntimeSnapshot<any, any, any>) => snapshot.state.state.path
 
 describe("invocations entered by a send", () => {
-  for (const strategy of ["generic", "compiled"] as const) {
+  for (const strategy of ["reference", "indexed"] as const) {
     describe(`${strategy} runtime`, () => {
       it.effect("runs invoked work until it first suspends before send returns", () =>
         Effect.gen(function*() {

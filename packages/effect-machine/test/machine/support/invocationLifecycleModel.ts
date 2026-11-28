@@ -97,7 +97,8 @@ export const makeInvocationProbe: Effect.Effect<InvocationProbe> = Effect.gen(fu
                   return Effect.never.pipe(
                     Effect.onInterrupt(() =>
                       sendTo(parent, behavior.event(epoch)).pipe(
-                        Effect.catchTag("StoppedError", () => Effect.void)
+                        Effect.catchTag("StoppedError", () => Effect.void),
+                        Effect.orDie
                       )
                     ),
                     Effect.asVoid

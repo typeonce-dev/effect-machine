@@ -28,10 +28,10 @@ type CounterRef = Machine.MachineRef<number, number, never, void>
 const startOwner = (
   work: Effect.Effect<
     void,
-    Machine.ChildAlreadyExistsError | Machine.StoppedError,
+    Machine.ChildAlreadyExistsError | Machine.StoppedError | Machine.MachineSchemaDecodeError,
     Machine.MachineRuntime | Machine.ChildMachineRuntime
   >,
-  strategy: "generic" | "compiled"
+  strategy: Process.LocalPlannerStrategy
 ) => {
   const owner = Machine.make({
     id: "Owner",
@@ -46,8 +46,8 @@ const startOwner = (
   return Process.startWithRuntimeStrategyForTesting(owner, strategy)
 }
 
-for (const strategy of ["generic", "compiled"] as const) {
-  describe(`MachineRuntime on the ${strategy} local runtime`, () => {
+for (const strategy of ["reference", "indexed"] as const) {
+  describe(`MachineRuntime on the ${strategy} planner`, () => {
     it.effect("spawns, sends to, and stops process logic owned by the machine", () =>
       Effect.gen(function*() {
         const spawned = yield* Deferred.make<CounterRef>()

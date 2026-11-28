@@ -53,17 +53,22 @@ layers use `toImpl` to read them instead of treating the erased public machine a
 
 Runtime responsibilities are separated as follows:
 
-- `process.ts` compiles machine definitions into process logic, for roots and for
-  child machines, and implements `LocalMachine`.
-- `runtime.ts` allocates a root runtime and selects an execution strategy. It is
-  bound to a function that builds the logic of a child machine, because child
-  descriptors hold no process logic.
+- `step.ts` owns the pure machine protocol shared by every host (`LocalMachine`,
+  `ClusterMachine`, `Machine.toStep`, and `MachineTest`), parameterized by an
+  execution plan (`executionPlan.ts`) and state ownership (`"Owned"` or
+  `"Persistent"`).
+- `stepHost.ts` carries out an owned step inside a local process: commands,
+  stopping and starting invoked work, emissions, and synchronous draining.
+- `process.ts` wires machine definitions onto `stepHost.ts` and `runtime.ts`,
+  for roots and for child machines, and implements `LocalMachine`.
+- `runtime.ts` allocates a root runtime and binds scope ownership and prepared
+  startup. It receives a function that builds the logic of a child machine,
+  because child descriptors hold no process logic.
 - `runtimeProtocol.ts` owns shared process contracts, child ownership, mailboxes,
-  and observation. It receives startup functions from the coordinator so child
-  startup does not create a dependency back to either execution strategy.
-- `runtimeGeneric.ts` runs the general Effect worker and supervisor.
-- `runtimeCompiled.ts` runs compiled statecharts, including synchronous owned
-  child startup. It preserves the same lifecycle contract as the generic runtime.
+  and observation.
+- `runtimeCompiled.ts` is the single local process driver for both machines
+  (draining compiled executions, including synchronous owned child startup) and
+  general `Machine.logic` processes.
 
 Consumers import directly from the module that owns a contract. Runtime modules
 must remain independent of planning and statechart semantics. The Cluster adapter

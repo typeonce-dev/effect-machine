@@ -235,6 +235,111 @@ describe("ClusterMachine machines that send to each other", () => {
       assert.isTrue(Exit.isFailure(exit) && Exit.hasDies(exit))
     }))
 
+  it.effect("reject refused events with MachineSchemaDecodeError on target.send, self.send, parent.send, and sendTo(child) while keeping receivers running", () =>
+    Effect.gen(function*() {
+      const ChildEvents = Machine.events({ Bump: { n: Schema.Number } })
+      const ParentEvents = Machine.events({ Probe: {}, Notify: { n: Schema.Number } })
+      const recorded: Array<unknown> = []
+
+      const childDef = Machine.make({
+        id: "ClusterChild",
+        root: Machine.state({ states: { Active: { fields: { total: Schema.Number } } } }),
+        events: ChildEvents,
+        parent: Machine.parent(ParentEvents),
+        effects: {
+          badParent: (parent: Machine.MachineTarget<never>) =>
+            Effect.flatMap(
+              Effect.flip(parent.send({ _tag: "Notify", n: "bad" } as never)),
+              (error) =>
+                Effect.sync(() => {
+                  recorded.push(["parent", error])
+                })
+            ).pipe(Effect.orDie)
+        }
+      }).handle({
+        initial: { target: "Active", data: { total: 0 } },
+        states: {
+          Active: {
+            on: { Bump: { target: "Active", data: ({ event, state }) => ({ total: state.total + event.n }) } },
+            invoke: { src: "badParent", input: ({ parent }) => parent, onDone: { stay: true } }
+          }
+        }
+      })
+      const Child = Machine.child("child", childDef)
+
+      const parentDef = Machine.make({
+        id: "ClusterParent",
+        root: Machine.state({ states: { Idle: {}, Probing: { fields: { count: Schema.Number } } } }),
+        events: ParentEvents,
+        children: { child: Child },
+        effects: {
+          probe: ({ children, self }: {
+            readonly self: Machine.MachineTarget<never>
+            readonly children: Machine.ChildOwner<never>
+          }) =>
+            Effect.gen(function*() {
+              const targetErr = yield* Effect.flip(
+                Ledger.target("ledger-1").send({ _tag: "Add", amount: "bad" } as never)
+              )
+              const selfErr = yield* Effect.flip(self.send({ _tag: "Notify", n: "bad" } as never))
+              const childOwnerErr = yield* Effect.flip(children.sendTo(Child, { _tag: "Bump", n: "bad" } as never))
+              const sendToErr = yield* Effect.flip(Machine.sendTo(Child, { _tag: "Bump", n: "bad" } as never))
+              recorded.push(["target", targetErr], ["self", selfErr], ["children.sendTo", childOwnerErr], [
+                "Machine.sendTo",
+                sendToErr
+              ])
+              // Valid send after rejections still works.
+              yield* Ledger.target("ledger-1").send({ _tag: "Add", amount: 3 })
+              yield* Machine.sendTo(Child, { _tag: "Bump", n: 4 })
+            }).pipe(Effect.orDie)
+        }
+      }).handle({
+        initial: { target: "Idle" },
+        states: {
+          Idle: { on: { Probe: { target: "Probing", data: { count: 0 } } } },
+          Probing: {
+            on: { Notify: { target: "Probing", data: ({ event, state }) => ({ count: state.count + event.n }) } },
+            invoke: [
+              { src: "child" },
+              { src: "probe", input: ({ children, self }) => ({ self, children }), onDone: { stay: true } }
+            ]
+          }
+        }
+      })
+      const Parent = ClusterMachine.make("ClusterParent", parentDef, { version: "1" })
+
+      const storage = makeTestStorage()
+      const messages = yield* makeMessages
+      yield* TestClock.adjust("1 second")
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const context = yield* Layer.mergeAll(Parent.toLayer(), Ledger.toLayer()).pipe(
+        Layer.provide(Layer.succeed(ClusterMachine.Storage, storage.service)),
+        Layer.provideMerge(Sharding.layer),
+        Layer.provide(Runners.layerNoop),
+        Layer.provide(Layer.succeed(MessageStorage.MessageStorage, messages.storage)),
+        Layer.provide(RunnerStorage.layerMemory),
+        Layer.provide(RunnerHealth.layerNoop),
+        Layer.provide(config()),
+        Layer.buildWithScope(scope)
+      )
+      yield* TestClock.adjust(1)
+      const parents = (yield* Effect.provideContext(Parent.client, context))("parent-1")
+      yield* parents.send({ _tag: "Probe" })
+      yield* settle
+
+      assert.strictEqual(recorded.length, 5)
+      for (const [, error] of recorded as Array<[string, unknown]>) {
+        assert.instanceOf(error, Machine.MachineSchemaDecodeError)
+      }
+      // Receivers kept running and processed valid events.
+      yield* parents.send({ _tag: "Notify", n: 2 })
+      yield* settle
+      assert.deepStrictEqual(totalOf(storage, "ledger-1"), { _tag: "Open", total: 3 })
+      const parentEntry = storage.entries.get(storageKey("ClusterParent", "parent-1"))
+      assert.strictEqual(parentEntry?.status._tag, "Active")
+      assert.deepStrictEqual(parentEntry?.snapshot.active.at(-1)?.value, { _tag: "Probing", count: 2 })
+    }).pipe(Effect.scoped))
+
   for (const dialect of dialects) {
     it.effect(`roll back what a step sends with its checkpoint, on ${dialect.name}`, () => {
       let failing = true

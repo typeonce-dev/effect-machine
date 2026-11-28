@@ -1405,8 +1405,12 @@ export declare namespace Logic {
     /** Stops the addressed child process. */
     readonly stop: Effect.Effect<void>
 
-    /** Sends an event to the addressed child process. */
-    readonly send: (event: Event) => Effect.Effect<void, StoppedError>
+    /**
+     * Sends an event to the addressed process. When the endpoint belongs to a
+     * machine whose event schema refuses the event, fails with
+     * {@link MachineSchemaDecodeError} and leaves the machine running.
+     */
+    readonly send: (event: Event) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   }
 
   /**
@@ -1466,12 +1470,16 @@ export declare namespace Logic {
     readonly spawn: Spawn<Event>
 
     /**
-     * Sends an event to a machine target or typed parent-local child address.
-     * An endpoint, such as `parent`, takes every event, and a machine target
-     * can reject one that its schema refuses.
+     * Sends an event to a process endpoint, machine target, or typed
+     * parent-local child address. When the addressed receiver is a machine
+     * whose event schema refuses the event, fails with
+     * {@link MachineSchemaDecodeError} and leaves the receiver running.
      */
     readonly sendTo: {
-      <TargetEvent>(target: Endpoint<TargetEvent>, event: TargetEvent): Effect.Effect<void, StoppedError>
+      <TargetEvent>(
+        target: Endpoint<TargetEvent>,
+        event: TargetEvent
+      ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
       <TargetEvent>(
         target: MachineTarget<TargetEvent>,
         event: TargetEvent
@@ -1479,7 +1487,7 @@ export declare namespace Logic {
       <Address extends ChildAddress<never>>(
         id: Address,
         event: ChildAddress.Event<Address>
-      ): Effect.Effect<void, StoppedError>
+      ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
     }
 
     /** Stops a child process selected by its parent-local address. */
@@ -1693,11 +1701,15 @@ export interface ChildOwner<OwnerEvent> {
     ChildMachine.StartRequirements<Child>
   >
 
-  /** Sends an event to one active child. Missing children are ignored. */
+  /**
+   * Sends an event to one active child. Missing children are ignored. An event
+   * that the child's event schema refuses fails with
+   * {@link MachineSchemaDecodeError} and leaves the child running.
+   */
   readonly sendTo: <Child extends ChildMachine.Any>(
     child: Child,
     event: ChildMachine.Event<Child>
-  ) => Effect.Effect<void, StoppedError>
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
 
   /** Stops one active child. Missing children are ignored. */
   readonly stop: <Child extends ChildMachine.Any>(child: Child) => Effect.Effect<void>
@@ -8174,11 +8186,15 @@ export declare namespace MachineStep {
       options: SpawnOptions | undefined
     ) => StepEffect<MachineRef<unknown, never, unknown, unknown, unknown>, unknown>
 
-    /** Sends an event to a child. A child that does not run is ignored. */
+    /**
+     * Sends an event to a child. A child that does not run is ignored. When the
+     * child is a machine whose event schema refuses the event, fails with
+     * {@link MachineSchemaDecodeError} and leaves the child running.
+     */
     readonly sendTo: (
       child: ChildMachine.Any | ChildAddress<never>,
       event: unknown
-    ) => Effect.Effect<void, StoppedError>
+    ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
 
     /** Stops a child. A child that does not run is ignored. */
     readonly stop: (child: ChildMachine.Any | ChildAddress<never>) => Effect.Effect<void>
@@ -8643,7 +8659,9 @@ export const spawn: {
  *
  * With the descriptor of an invoked child machine, it requires only
  * {@link ChildMachineRuntime}, which `ClusterMachine` provides too. With a
- * child address, it requires {@link MachineRuntime}.
+ * child address, it requires {@link MachineRuntime}. When the addressed child
+ * is a machine whose event schema refuses the event, fails with
+ * {@link MachineSchemaDecodeError} and leaves the child running.
  *
  * @category runtime
  * @since 0.4.0
@@ -8652,11 +8670,11 @@ export const sendTo: {
   <Child extends ChildMachine.Any>(
     child: Child,
     event: ChildMachine.Event<Child>
-  ): Effect.Effect<void, StoppedError, ChildMachineRuntime>
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError, ChildMachineRuntime>
   <Address extends ChildAddress<never>>(
     id: Address,
     event: ChildAddress.Event<Address>
-  ): Effect.Effect<void, StoppedError, MachineRuntime>
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError, MachineRuntime>
 } = internal.sendTo as never
 
 /**

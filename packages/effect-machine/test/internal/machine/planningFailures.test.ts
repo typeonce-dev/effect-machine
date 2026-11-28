@@ -79,7 +79,7 @@ describe("planning failure classification", () => {
     )
   })
 
-  for (const strategy of ["generic", "compiled"] as const) {
+  for (const strategy of ["reference", "indexed"] as const) {
     it.effect(`${strategy}: wraps an initializer defect in StartupError`, () =>
       Effect.gen(function*() {
         const error = yield* Effect.flip(

@@ -60,7 +60,7 @@ const makeFlatMachine = () => {
   })
 }
 describe("machine planner and runtime strategies", () => {
-  for (const strategy of ["generic", "compiled"] as const) {
+  for (const strategy of ["reference", "indexed"] as const) {
     it.effect(`keeps independent root lifecycles isolated with the ${strategy} runtime`, () =>
       Effect.gen(function*() {
         const machine = makeFlatMachine()
@@ -798,7 +798,7 @@ describe("machine planner and runtime strategies", () => {
           }
         }
       })
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const ref = yield* openWithRuntimeStrategy(machine, strategy)
         const updated = yield* ref.changes.pipe(
           Stream.filter((snapshot) => snapshot.status === "active" && snapshot.state.state.value.value === 2),
@@ -862,7 +862,7 @@ describe("machine planner and runtime strategies", () => {
           }
         }
       })
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         value = 1
         const ref = yield* openWithRuntimeStrategy(machine, strategy)
         const observed = yield* ref.emissions.pipe(
@@ -909,7 +909,7 @@ describe("machine planner and runtime strategies", () => {
           }
         }
       })
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const prepared = yield* prepareWithRuntimeStrategy(machine, strategy)
         const observed = yield* prepared.emissions.pipe(
           Stream.take(1),
@@ -925,7 +925,7 @@ describe("machine planner and runtime strategies", () => {
     Effect.scoped(Effect.gen(function*() {
       const machine = makeFlatMachine()
       const results: Array<ReadonlyArray<unknown>> = []
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const prepared = yield* prepareWithRuntimeStrategy(machine, strategy)
         const observed = yield* prepared.inspection.pipe(
           Stream.runCollect,
@@ -946,7 +946,7 @@ describe("machine planner and runtime strategies", () => {
     Effect.gen(function*() {
       const machine = makeFlatMachine()
       const traces: Array<ReadonlyArray<unknown>> = []
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const ref = yield* openWithRuntimeStrategy(machine, strategy)
         const trace: Array<unknown> = []
         for (const event of [new Noop({}), new Increment({}), new Reenter({}), new Increment({}), new Finish({})]) {
@@ -998,7 +998,7 @@ describe("machine planner and runtime strategies", () => {
         }
       })
       const traces: Array<ReadonlyArray<unknown>> = []
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         started = yield* Deferred.make<void>()
         const ref = yield* openWithRuntimeStrategy(machine, strategy)
         // Delivery is synchronous once startup has settled and the machine is
@@ -1027,7 +1027,7 @@ describe("machine planner and runtime strategies", () => {
     Effect.gen(function*() {
       const machine = makeFlatMachine()
       const results: Array<unknown> = []
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const ref = yield* openWithRuntimeStrategy(machine, strategy)
         const probe = yield* MachineTest.probe(machine, ref)
         const steps = []
@@ -1059,7 +1059,7 @@ describe("machine planner and runtime strategies", () => {
   it.effect("does not mutate retained public snapshots in either runtime strategy", () =>
     Effect.gen(function*() {
       const machine = makeFlatMachine()
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const ref = yield* openWithRuntimeStrategy(machine, strategy)
         const retained = yield* ref.snapshot
         const retainedEncoding = yield* Machine.encodeSnapshot(machine, retained.state)
@@ -1115,7 +1115,7 @@ describe("machine planner and runtime strategies", () => {
       })
       assert.strictEqual(ExecutionPlan.selectExecutionPlanForTesting(machine, "auto").strategy, "indexed-flat")
       const results: Array<unknown> = []
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const ref = yield* openWithRuntimeStrategy(machine, strategy)
         results.push({
           output: yield* ref.join,
@@ -1212,7 +1212,7 @@ describe("machine planner and runtime strategies", () => {
         }
       })
       const outputs: Array<string> = []
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const ref = yield* openWithRuntimeStrategy(parentMachine, strategy)
         outputs.push(yield* ref.join)
       }
@@ -1293,7 +1293,7 @@ describe("machine planner and runtime strategies", () => {
         steps.push({ event, plan })
         state = plan.next
       }
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         yield* verifyManagedExecution({
           machine,
           open: openWithRuntimeStrategy(machine, strategy),
@@ -1413,7 +1413,7 @@ describe("machine planner and runtime strategies", () => {
   it.effect("matches generic and compiled managed runtimes when a stale invocation result is queued", () =>
     Effect.scoped(Effect.gen(function*() {
       const results: Array<unknown> = []
-      for (const strategy of ["generic", "compiled"] as const) {
+      for (const strategy of ["reference", "indexed"] as const) {
         const holdEntered = yield* Deferred.make<void>()
         const releaseHold = yield* Deferred.make<void>()
         const attempts = [yield* Deferred.make<number>(), yield* Deferred.make<number>()]

@@ -17,7 +17,8 @@ export const sendInferred = (child: Machine.ChildAddress<number>, event: number)
 export const sendAnnotated = (
   child: Machine.ChildAddress<number>,
   event: number
-): Effect.Effect<void, Machine.StoppedError, Machine.MachineRuntime> => Machine.sendTo(child, event)
+): Effect.Effect<void, Machine.StoppedError | Machine.MachineSchemaDecodeError, Machine.MachineRuntime> =>
+  Machine.sendTo(child, event)
 
 export const spawnInferred = Machine.spawn(Machine.logic({ initial: 0, run: () => Effect.never }), { id: "worker" })
 

@@ -21,7 +21,7 @@ import type { Inspection } from "../../LocalMachine.js"
 import type { ChildMachine, Machine } from "../../Machine.js"
 import * as ChildRegistry from "./childRegistry.js"
 import * as CommandRuntime from "./commandRuntime.js"
-import { ChildAlreadyExistsError, failPlanning, toStartupFailure } from "./errors.js"
+import { ChildAlreadyExistsError, failPlanning } from "./errors.js"
 import type * as ExecutionPlan from "./executionPlan.js"
 import type * as InvocationResolution from "./invocationResolution.js"
 import * as Runtime from "./runtimeProtocol.js"
@@ -101,9 +101,9 @@ const runCommands = (commands: ReadonlyArray<Step.Command>, scope: Scope): Effec
   Effect.forEach(commands, (command) => {
     switch (command._tag) {
       case "Send":
-        return scope.sendTo(command.target, command.event)
+        return Runtime.deliverFromScope(scope, command.target, command.event)
       case "SendToChild":
-        return scope.sendTo(command.child, command.event)
+        return Runtime.deliverFromScope(scope, command.child, command.event)
       case "StopChild":
         return scope.stopChild(command.child)
     }
@@ -238,13 +238,14 @@ const report = (
   message: Runtime.WorkMessage,
   invocationSessionId: string | undefined
 ): Effect.Effect<void> =>
-  (invocationSessionId === undefined || scope.self.sendInspected === undefined
-    ? scope.self.send(message)
-    : scope.self.sendInspected(
-      message,
-      scope.self.inspectionSubject,
-      { _tag: "ProgramInvocation", invocationSessionId } satisfies Inspection.Causation
-    )).pipe(Effect.catchTag("StoppedError", () => Effect.void))
+  Runtime.deliverToEndpoint(
+    scope.self,
+    message,
+    invocationSessionId === undefined ? undefined : scope.self.inspectionSubject,
+    invocationSessionId === undefined
+      ? undefined
+      : ({ _tag: "ProgramInvocation", invocationSessionId } satisfies Inspection.Causation)
+  ).pipe(Effect.catchTag("StoppedError", () => Effect.void))
 
 /** Starts one piece of work that a step listed, as an owned process of the machine. */
 const startWork = (context: Context, kernel: Kernel, work: Step.Work): Effect.Effect<void, any, any> => {
@@ -394,7 +395,6 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
   ): Drain => {
     const scope = context.scope
     const exit = step.exit
-    const done = exit !== undefined
     // Work that ended in a state the step exits is awaited with `step.stop`, so
     // its process has stopped before the state is entered again. Remaining work
     // of non-exited states on a final step is in `step.stopAfter`.
@@ -425,7 +425,7 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
     const continueAfterCommit = (): Drain => {
       const continued = Effect.suspend((): Drain => {
         if (acknowledged) context.completeMessage({ before, plan: planOf(step), after })
-        return done ? Effect.succeed(Option.some((exit as Exit.Success<unknown>).value)) : loop(context)
+        return exit !== undefined && Exit.isSuccess(exit) ? Effect.succeed(Option.some(exit.value)) : loop(context)
       })
       return afterCommit.length === 0 ? continued : runSequentialDiscard(afterCommit).pipe(Effect.andThen(continued))
     }
@@ -543,14 +543,13 @@ const initialOf = (
   host: Host | undefined
 ): Runtime.CompiledProcessInitial<Machine.Snapshot<any>, unknown> => {
   const exit = step.exit
-  const done = exit !== undefined && Exit.isSuccess(exit)
-  if (host === undefined) {
-    return done
-      ? { state: step.snapshot, done: true, output: (exit as Exit.Success<unknown>).value }
-      : { state: step.snapshot, done: false, output: undefined }
+  if (exit !== undefined && Exit.isSuccess(exit)) {
+    return host === undefined
+      ? { state: step.snapshot, done: true, output: exit.value }
+      : { state: step.snapshot, done: true, output: exit.value, executionState: host }
   }
-  return done
-    ? { state: step.snapshot, done: true, output: (exit as Exit.Success<unknown>).value, executionState: host }
+  return host === undefined
+    ? { state: step.snapshot, done: false, output: undefined }
     : { state: step.snapshot, done: false, output: undefined, executionState: host }
 }
 
@@ -587,16 +586,8 @@ export const makeExecution = (
   // when it starts, so it starts without an Effect.
   const initialSync = entry._tag === "Initial" && kernel.plan.initial !== undefined
     ? (scope: Scope): Runtime.CompiledProcessInitial<Machine.Snapshot<any>, unknown> => {
-      if (childless && !isInspected(scope)) {
-        let planned: ReturnType<NonNullable<typeof kernel.plan.initial>>
-        try {
-          planned = kernel.plan.initial!(entry.args, scope)
-        } catch (error) {
-          throw toStartupFailure(error)
-        }
-        return planned.done
-          ? { state: planned.state, done: true, output: planned.output }
-          : { state: planned.state, done: false, output: undefined }
+      if (kernel.startSnapshot !== undefined && !isInspected(scope)) {
+        return kernel.startSnapshot(scope, entry.args)
       }
       const started = first(scope)
       if (Exit.isFailure(started)) throw Cause.squash(started.cause)
@@ -604,7 +595,7 @@ export const makeExecution = (
       if (step.commands.length > 0 || step.emitted.length > 0) {
         throw new Error("Machine started by its execution plan planned startup commands or emissions")
       }
-      if (entry._tag === "Initial" && isInspected(scope)) scope.inspectInitial(step.entered, step.microsteps)
+      if (isInspected(scope)) scope.inspectInitial(step.entered, step.microsteps)
       return initialOf(step, host(step))
     }
     : undefined
