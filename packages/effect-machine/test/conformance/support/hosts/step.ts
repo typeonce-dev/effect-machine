@@ -437,6 +437,12 @@ export const stepHost: Host = {
           if (runner.state !== done.state) break
           yield* startWork(runner, work)
         }
+        if (done.stopAfter.length > 0) {
+          yield* Effect.all(done.stopAfter.map((work) => stopWork(runner, work)), {
+            concurrency: "unbounded",
+            discard: true
+          })
+        }
         if (done.exit !== undefined) {
           const spawned = Array.from(runner.spawned.values())
           runner.spawned.clear()

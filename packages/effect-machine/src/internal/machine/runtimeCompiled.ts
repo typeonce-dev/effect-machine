@@ -77,7 +77,8 @@ import {
   type StartProcess,
   stopAcknowledgedMessage,
   succeedAcknowledgedMessage,
-  type VersionedSnapshot
+  type VersionedSnapshot,
+  WorkMessage
 } from "./runtimeProtocol.js"
 
 const CompiledStoppedCompletion: unique symbol = Symbol("effect/Machine/CompiledStoppedCompletion")
@@ -92,20 +93,22 @@ type CompiledRunState = "Initializing" | "Idle" | "Draining"
 /**
  * The endpoint of a compiled process: what its work, its children and its
  * parent send to. It delivers, so a refused event fails the machine when it is
- * planned. `send` and `sendInspected` live on the prototype, so an endpoint
- * costs no closure; an endpoint copied by spreading keeps only its fields and
- * replaces both.
+ * planned. Prototype getters and methods keep an endpoint to one reference
+ * slot with no eager `stop` Effect or closure.
  */
 class CompiledAddress implements ProcessEndpoint<unknown> {
-  readonly id: string
-  readonly sessionId: string
-  declare readonly inspectionSubject?: Inspection.Subject
-  constructor(private readonly process: LocalProcess, readonly stop: Effect.Effect<void>) {
-    this.id = process.id
-    this.sessionId = process.sessionId
-    if (process.inspectionSubject !== undefined) {
-      ;(this as { inspectionSubject?: Inspection.Subject }).inspectionSubject = process.inspectionSubject
-    }
+  constructor(private readonly process: LocalProcess) {}
+  get id(): string {
+    return this.process.id
+  }
+  get sessionId(): string {
+    return this.process.sessionId
+  }
+  get inspectionSubject(): Inspection.Subject | undefined {
+    return this.process.inspectionSubject
+  }
+  get stop(): Effect.Effect<void> {
+    return Effect.suspend(() => this.process.stopFromProcess())
   }
   send(event: unknown): Effect.Effect<void, StoppedError> {
     return this.process.deliver(event, undefined, undefined)
@@ -207,7 +210,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     this.send = inspector === undefined
       ? (event) => this.offerMessage(event, "Sent")
       : (event) => this.sendPublic(event)
-    this.address = new CompiledAddress(this, Effect.suspend(() => this.stopFromProcess()))
+    this.address = new CompiledAddress(this)
   }
 
   protected get inspector(): InspectionRuntime.Runtime | undefined {
@@ -281,7 +284,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     return execution?._tag === "Compiled" ? execution.decodeEvent : undefined
   }
 
-  private get childless(): boolean {
+  protected get childless(): boolean {
     return executionIsChildless(this.logic.execution)
   }
 
@@ -311,11 +314,12 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
   protected abstract run(): Effect.Effect<void, never, any>
 
   /** The run state of an initialized process that does not run yet. */
-  protected abstract readonly initializedRunState: CompiledRunState
+  protected abstract get initializedRunState(): CompiledRunState
 
   initializeCompiledSync(): Effect.Effect<MachineRef<any, any, any, any>, unknown> {
     this.publishCreated()
-    if (!this.childless) this.childRuntime = this.makeChildRuntime()
+    const childless = this.childless
+    if (!childless) this.childRuntime = this.makeChildRuntime()
     const parent = this.options.parent
     const sendParent = this.options.sendParent ?? (parent === undefined
       ? noParentSend
@@ -373,7 +377,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
       this.requestTerminationSync({ _tag: "Done", output: initialized.output })
     }
     if (
-      initialized.done === false && this.childless &&
+      initialized.done === false && childless &&
       this.lifecycle === "Active" &&
       this.mailbox.items === undefined
     ) {
@@ -557,7 +561,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     return snapshot
   }
 
-  protected stopFromProcess(): Effect.Effect<void> {
+  stopFromProcess(): Effect.Effect<void> {
     const request = this.requestTermination({ _tag: "Stopped" }).pipe(Effect.asVoid)
     return this.runState === "Initializing" ? request : request.pipe(Effect.andThen(Effect.interrupt))
   }
@@ -627,7 +631,8 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     return Effect.suspend(() => {
       const inspector = this.inspector
       const subject = this.inspectionSubject
-      const message: ProcessMessage<unknown> = inspector?.isActive() === true && subject !== undefined
+      const message: ProcessMessage<unknown> = inspector?.isActive() === true && subject !== undefined &&
+          !(event instanceof WorkMessage && sent === undefined)
         ? makeInspectedMessage(
           inspector,
           subject,
@@ -659,32 +664,37 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
         if (this.mailbox.closed || this.lifecycle !== "Active") {
           return Effect.fail(new StoppedError())
         }
+        const execution = this.logic.execution
+        const compiled = execution?._tag === "Compiled" ? execution : undefined
         let message = offered
-        const decode = this.decodeEvent
-        if (decoding !== "Decoded" && decode !== undefined) {
-          // Decoded inline, so a send allocates nothing more than before.
-          try {
-            message = decode(offered)
-          } catch (error) {
-            if (decoding === "Sent" && error instanceof MachineSchemaDecodeError) return Effect.fail(error)
-            message = new RefusedEvent(error)
+        if (decoding !== "Decoded") {
+          const decode = compiled?.decodeEvent
+          if (decode !== undefined && (decoding === "Sent" || !(offered instanceof WorkMessage))) {
+            // Decoded inline, so a send allocates nothing more than before.
+            try {
+              message = decode(offered)
+            } catch (error) {
+              if (decoding === "Sent" && error instanceof MachineSchemaDecodeError) return Effect.fail(error)
+              message = new RefusedEvent(error)
+            }
           }
         }
-        const inspector = this.inspector
         const subject = this.inspectionSubject
-        if (inspector !== undefined && subject !== undefined) publishInspectedSent(inspector, subject, message)
+        if (subject !== undefined) {
+          const inspector = this.inspector
+          if (inspector !== undefined) publishInspectedSent(inspector, subject, message)
+        }
         this.offerRevision += 1
         // Initialization drains whatever it queued once it finishes, and an
         // idle machine has an empty mailbox, so it receives the message directly.
-        const context = this.compiledContext
-        const drain = this.runState === "Idle" && context !== undefined ? this.execution.drain : undefined
-        const runSync = drain?._tag === "Owned" ? drain.runSync : undefined
-        if (runSync === undefined) {
-          this.enqueue(message)
-        }
         if (this.runState !== "Idle") {
+          this.enqueue(message)
           return Effect.void
         }
+        const context = this.compiledContext
+        const runSync = context !== undefined && compiled !== undefined && compiled.drain._tag === "Owned"
+          ? compiled.drain.runSync
+          : undefined
         // An idle machine drains in the sender's turn, so a transition that
         // completes synchronously is committed before `send` returns. Sends
         // that arrive while draining only enqueue.
@@ -704,6 +714,7 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
           this.scheduleChangesFlush(fiber.currentDispatcher)
           return Effect.void
         }
+        this.enqueue(message)
         return this.startWorker(undefined)
       })
     )
@@ -1109,8 +1120,13 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
     return message
   }
 
-  beginCompiledMessage(message: ProcessMessage<unknown>): void {
-    this.inFlightMessage = isAcknowledgedMessage(message) ? message : undefined
+  beginCompiledMessage(message: ProcessMessage<unknown>): boolean {
+    if (isAcknowledgedMessage(message)) {
+      this.inFlightMessage = message
+      return true
+    }
+    this.inFlightMessage = undefined
+    return false
   }
 
   completeCompiledMessage(delivery: AcknowledgedDelivery<unknown>): void {
@@ -1279,6 +1295,19 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
 
 /** A machine: its compiled execution drains its mailbox. */
 class MachineProcess extends LocalProcess {
+  constructor(
+    logic: ProcessLogic<any, any, any, any, any, any>,
+    options: StartInternalOptions,
+    services: Context.Context<any>,
+    sessionId: string
+  ) {
+    super(logic, options, services, sessionId)
+  }
+
+  protected override get childless(): boolean {
+    return this.execution.childless
+  }
+
   [acknowledgedSend](
     event: unknown
   ): Effect.Effect<AcknowledgedDelivery<unknown>, unknown | StoppedError> {
@@ -1291,7 +1320,9 @@ class MachineProcess extends LocalProcess {
     })
   }
 
-  protected readonly initializedRunState: CompiledRunState = "Idle"
+  protected get initializedRunState(): CompiledRunState {
+    return "Idle"
+  }
 
   protected makeChildRuntime(): ChildRuntime {
     return makeChildRuntimeSync(
@@ -1334,7 +1365,9 @@ class MachineProcess extends LocalProcess {
 class LogicProcess extends LocalProcess {
   // A resident program runs from the end of its startup until it exits, so
   // the process never rests idle and every send only enqueues.
-  protected readonly initializedRunState: CompiledRunState = "Initializing"
+  protected get initializedRunState(): CompiledRunState {
+    return "Initializing"
+  }
   protected override readonly mailbox: ProcessMailbox<unknown> = makeProcessMailbox()
   private updates: Semaphore.Semaphore | undefined
 
@@ -1356,7 +1389,7 @@ class LogicProcess extends LocalProcess {
    * running, the process that stops itself never continues: the program is
    * interrupted, and the caller waits until it is.
    */
-  protected override stopFromProcess(): Effect.Effect<void> {
+  override stopFromProcess(): Effect.Effect<void> {
     const request = this.requestTermination({ _tag: "Stopped" }).pipe(Effect.asVoid)
     return this.runState === "Initializing"
       ? request
@@ -1465,8 +1498,8 @@ class CompiledProcessContextImpl implements CompiledProcessContext<unknown, unkn
     return this.process.pollCompiledMessage()
   }
 
-  beginMessage(message: ProcessMessage<unknown>): void {
-    this.process.beginCompiledMessage(message)
+  beginMessage(message: ProcessMessage<unknown>): boolean {
+    return this.process.beginCompiledMessage(message)
   }
 
   state(): unknown {
@@ -1491,7 +1524,7 @@ export const startCompactCompiledInternal: StartProcess = Effect.fnUntraced(func
   logic: ProcessLogic<any, any, any, any, any, any>,
   options: StartInternalOptions
 ) {
-  const sessionId = options.sessionId ?? (yield* options.runtime.nextSessionId)
+  const sessionId = options.sessionId ?? options.runtime.nextSessionIdSync()
   const services = yield* Effect.context<any>()
   const execution = logic.execution?._tag === "Compiled" ? logic.execution : undefined
   const process = logic.execution?._tag === "Compiled"

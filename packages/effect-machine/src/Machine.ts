@@ -7778,7 +7778,7 @@ export declare namespace MachineStep {
    *
    * A host carries a step out in this order, which is the order of
    * `LocalMachine`: it carries out `commands`, interrupts `stop`, publishes
-   * `snapshot`, delivers `emitted`, and then starts `start`.
+   * `snapshot`, delivers `emitted`, starts `start`, and interrupts `stopAfter`.
    *
    * `snapshot` and `microsteps` are built when they are first read, so a host
    * that publishes neither pays for neither.
@@ -7808,7 +7808,11 @@ export declare namespace MachineStep {
     /** What transitions asked of the host with `enqueue.sendTo` and `enqueue.stop`, in order. */
     readonly commands: ReadonlyArray<Command<M>>
 
-    /** Running work to interrupt, in order. Its `Exit` is not reported. */
+    /**
+     * Running work to interrupt before publishing `snapshot`, in order: work of
+     * exited states, or all remaining work when the machine fails or is
+     * stopped. Its `Exit` is not reported.
+     */
     readonly stop: ReadonlyArray<Work<M>>
 
     /** Events emitted to the observers of the machine, in order. */
@@ -7816,6 +7820,14 @@ export declare namespace MachineStep {
 
     /** Work to start, in order. Report its end with `settle`. */
     readonly start: ReadonlyArray<Work<M>>
+
+    /**
+     * Running work of states that were not exited, to interrupt after
+     * publishing `snapshot` and delivering `emitted` when this step reaches a
+     * final state, latest first. Empty on every non-final, failed, or owner-stopped
+     * step. Its `Exit` is not reported.
+     */
+    readonly stopAfter: ReadonlyArray<Work<M>>
 
     /**
      * Every piece of work that runs once this step is carried out, in start

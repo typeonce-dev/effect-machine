@@ -6,8 +6,9 @@
 
 import * as Effect from "effect/Effect"
 import type { Machine } from "../../Machine.js"
+import * as ExecutionPlan from "./executionPlan.js"
 import { type CapturedStateConfig, toImpl } from "./implementation.js"
-import { decodeEventSync } from "./protocol.js"
+import { makeEventDecoderSync } from "./protocol.js"
 import * as ProcessRuntime from "./runtime.js"
 import * as internalRuntimeProtocol from "./runtimeProtocol.js"
 import * as StepHost from "./stepHost.js"
@@ -29,29 +30,27 @@ const hasInvokeCapability = (machine: Machine.Any): boolean => {
 const eventDecoders = new WeakMap<Machine.Any, internalRuntimeProtocol.EventDecoder>()
 
 // One decoder per machine, so a started process holds no closure of its own
-// for it. What work reports is the runtime's own message and is not decoded.
+// for it.
 const eventDecoderOf = (machine: Machine.Any): internalRuntimeProtocol.EventDecoder => {
   let decoder = eventDecoders.get(machine)
   if (decoder === undefined) {
-    decoder = (event) => event instanceof internalRuntimeProtocol.WorkMessage ? event : decodeEventSync(machine, event)
+    decoder = makeEventDecoderSync(machine)
     eventDecoders.set(machine, decoder)
   }
   return decoder
 }
-
-type Planner = "Compiled" | "Reference"
 
 // Process logic executes erased machine definitions. The public `LocalMachine`
 // module owns the typed contract that specializes this boundary.
 const makeProcessLogic = (
   machine: Machine.Any,
   entry: StepHost.Entry,
-  planner: Planner
+  plan: ExecutionPlan.CompiledExecutionPlan
 ): internalRuntimeProtocol.ProcessLogic<any, any, any, any, any, any> => {
   const execution = StepHost.makeExecution(
     machine,
     entry,
-    planner,
+    plan,
     !hasInvokeCapability(machine),
     eventDecoderOf(machine)
   )
@@ -74,7 +73,7 @@ export const toProcessLogic = (
   ...args: ReadonlyArray<unknown>
 ): internalRuntimeProtocol.ProcessLogic<any, any, any, any, any, any> => {
   if (args.length > 0) {
-    return makeProcessLogic(machine, { _tag: "Initial", args }, "Compiled")
+    return makeProcessLogic(machine, { _tag: "Initial", args }, ExecutionPlan.compileExecutionPlan(machine))
   }
   // The execution descriptor stores process-local invoke sessions by each
   // runtime address and evaluates initialization/services on every start. A
@@ -85,7 +84,7 @@ export const toProcessLogic = (
   if (cached !== undefined) {
     return cached as any
   }
-  const logic = makeProcessLogic(machine, { _tag: "Initial", args }, "Compiled")
+  const logic = makeProcessLogic(machine, { _tag: "Initial", args }, ExecutionPlan.compileExecutionPlan(machine))
   initialProcessLogicCache.set(machine, logic as any)
   return logic
 }
@@ -94,7 +93,7 @@ const toResumedProcessLogic = (
   machine: Machine.Any,
   snapshot: Machine.Snapshot<any>
 ): internalRuntimeProtocol.ProcessLogic<any, any, any, any, any, any> =>
-  makeProcessLogic(machine, { _tag: "Resume", snapshot }, "Compiled")
+  makeProcessLogic(machine, { _tag: "Resume", snapshot }, ExecutionPlan.compileExecutionPlan(machine))
 
 const toChildProcessLogic: internalRuntimeProtocol.MakeChildLogic = (machine, input) =>
   machine.input === undefined ? toProcessLogic(machine) : toProcessLogic(machine, input)
@@ -109,7 +108,7 @@ const strategyLogic = (
   entry: StepHost.Entry
 ): internalRuntimeProtocol.ProcessLogic<any, any, any, any, any, any> =>
   strategy === "generic"
-    ? makeProcessLogic(machine, entry, "Reference")
+    ? makeProcessLogic(machine, entry, ExecutionPlan.referenceExecutionPlan(machine))
     : entry._tag === "Initial"
     ? toProcessLogic(machine, ...entry.args)
     : toResumedProcessLogic(machine, entry.snapshot)

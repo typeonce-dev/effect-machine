@@ -616,6 +616,64 @@ const finish: Scenario = {
   ]
 }
 
+const finishStopOrder: Scenario = {
+  name: "stops work of states that stay active after publishing the final state and emissions",
+  machine: (fixture) => {
+    const observed = (name: string) =>
+      Effect.onInterrupt(
+        Effect.orDie(fixture.work(name)),
+        () =>
+          Effect.sync(() => {
+            const { emitted, state } = fixture.hostState()
+            fixture.note(`${name} at ${state ?? "none"} emitted=${emitted}`)
+          })
+      )
+    return Machine.make({
+      root: Machine.state({
+        states: {
+          Idle: {},
+          Active: { states: { Open: {}, Closed: { type: "final" } } }
+        }
+      }),
+      events: Machine.events({ Go: {}, Finish: {} }),
+      emittedEvents: Machine.emittedEvents({ Finished: {} }),
+      effects: { outer: observed("outer"), inner: Effect.orDie(fixture.work("inner")) }
+    }).handle({
+      initial: { target: "Idle" },
+      states: {
+        Idle: { on: { Go: { target: "Active" } } },
+        Active: {
+          invoke: { src: "outer", onDone: { stay: true } },
+          initial: { target: "Active.Open" },
+          states: {
+            Open: {
+              invoke: { src: "inner", onDone: { stay: true } },
+              on: {
+                Finish: {
+                  target: "Active.Closed",
+                  commands: (_, enqueue) => enqueue.emit({ _tag: "Finished" })
+                }
+              }
+            },
+            Closed: {}
+          }
+        }
+      }
+    })
+  },
+  start,
+  steps: [
+    send({ _tag: "Go" }, { happens: [{ "Active.Open": {} }, started("outer"), started("inner")] }),
+    send({ _tag: "Finish" }, {
+      happens: [{ "Active.Closed": {} }],
+      stopped: ["inner", "outer"],
+      emits: [{ _tag: "Finished" }],
+      log: ["outer at Active.Closed emitted=1"],
+      outcome: final()
+    })
+  ]
+}
+
 const retries: Scenario = {
   name: "retries work through a choice, and finishes with its output",
   machine: (fixture) =>
@@ -1079,6 +1137,7 @@ export const invocations: ReadonlyArray<Scenario> = [
   inputs,
   nested,
   finish,
+  finishStopOrder,
   retries,
   effects,
   initialWork,

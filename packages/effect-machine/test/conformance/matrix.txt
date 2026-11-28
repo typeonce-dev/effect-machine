@@ -46,6 +46,7 @@ starts no work for a state it only passes through                               
 maps the input of work from the state and the event that entered it                         | runs                   | runs                    | runs        | runs                         | runs
 stops and starts the work of every level that a step exits and enters                       | runs                   | runs                    | runs        | runs                         | runs
 stops all work when it ends, also that of states that stay active                           | runs                   | runs                    | runs        | differs                      | runs
+stops work of states that stay active after publishing the final state and emissions        | runs                   | runs                    | runs        | runs                         | runs
 retries work through a choice, and finishes with its output                                 | runs                   | runs                    | runs        | runs                         | runs
 emits and raises events from the outcome of work                                            | runs                   | runs                    | runs        | runs                         | runs
 starts the work of its initial state before any event                                       | runs                   | runs                    | runs        | differs                      | runs

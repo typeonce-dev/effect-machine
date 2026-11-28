@@ -130,7 +130,7 @@ export const registerChild = (
   if (registry.closed || entry === undefined || entry._tag !== "Starting" || entry.token !== token) {
     return false
   }
-  registry.children.delete(key)
+  if (registry.children.size > 1) registry.children.delete(key)
   const started: ChildEntry = entry.ownerKey === undefined
     ? { _tag: "Started", token, descriptor, ref }
     : {

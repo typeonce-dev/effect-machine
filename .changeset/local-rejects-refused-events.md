@@ -9,3 +9,5 @@ A timer that cannot start now has one failure mode: `Machine.MachineStep.Work.Ti
 A transition that throws follows one documented rule on every host: the error goes to the sender when one waits for the event to be processed, and otherwise the machine fails. Each host keeps its behaviour.
 
 Every machine and every `Machine.logic` that `LocalMachine` runs now shares one process. A `send` to logic whose stop was already requested fails with `StoppedError`, as it does for a machine, and the `Initialized` inspection event of an inspected machine lists its entry paths and microsteps in the order of the reference planner.
+
+`Machine.MachineStep.Step` now splits work stopped when reaching a final state into `stop` (work of exited states, interrupted before publishing `snapshot`) and `stopAfter` (remaining work of non-exited states, interrupted after delivering `emitted`, latest first). Hosts carry out a step in order: `commands`, `stop`, `snapshot`, `emitted`, `start`, `stopAfter`. On non-final, failed, or owner-stopped steps, `stopAfter` is empty.

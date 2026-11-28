@@ -149,6 +149,8 @@ const outcomeChannels = (definition: CapturedInvocation.CapturedInvocation): Out
 
 type CapturedChild = Extract<CapturedInvocation.CapturedInvocation, { readonly child: ChildMachine.Any }>
 
+const staticChildInvocations = new WeakMap<CapturedChild, ChildInvocation>()
+
 // A child without input does not depend on its entry context, so neither
 // building nor retaining one is worthwhile.
 const resolveChild = (
@@ -163,6 +165,14 @@ const resolveChild = (
   child: definition.child,
   input
 })
+
+const resolveStaticChild = (definition: CapturedChild, path: string): ChildInvocation => {
+  const cached = staticChildInvocations.get(definition)
+  if (cached !== undefined && cached.path === path) return cached
+  const resolved = resolveChild(definition, path, undefined)
+  if (cached === undefined) staticChildInvocations.set(definition, resolved)
+  return resolved
+}
 
 const resolveDefinition = (
   definition: CapturedInvocation.CapturedInvocation,
@@ -227,10 +237,12 @@ export const resolve = (
   configuration: Configuration.ActiveConfiguration,
   entryPaths: ReadonlyArray<string>,
   event: Machine.LifecycleEvent<any>,
-  capabilities: InvocationCapabilities
+  capabilities: InvocationCapabilities | (() => InvocationCapabilities)
 ): ReadonlyArray<InvocationGroup> => {
   let groups: Array<InvocationGroup> | undefined
-  for (const path of Planner.sortEntryPaths(machine, entryPaths)) {
+  let resolvedCapabilities: InvocationCapabilities | undefined
+  const ordered = entryPaths.length <= 1 ? entryPaths : Planner.sortEntryPaths(machine, entryPaths)
+  for (const path of ordered) {
     if (!configuration.active.has(path)) continue
     const definitions = CapturedInvocation.list(Configuration.getStateConfigByPath(machine, path)?.invoke)
     if (definitions.length === 0) continue
@@ -239,12 +251,12 @@ export const resolve = (
       path,
       invocations: definitions.map((definition) =>
         "child" in definition && !("input" in definition)
-          ? resolveChild(definition, path, undefined)
+          ? resolveStaticChild(definition, path)
           : resolveDefinition(
             definition,
             path,
             context ??= {
-              ...capabilities,
+              ...(resolvedCapabilities ??= typeof capabilities === "function" ? capabilities() : capabilities),
               state: configuration.values.get(path),
               containingState: Configuration.getParentValue(machine, configuration, path),
               ancestors: Configuration.getParentValues(machine, configuration, path),
@@ -267,11 +279,14 @@ export const resolveEntries = (
   machine: Machine.Any,
   configuration: Configuration.ActiveConfiguration,
   entries: Iterable<readonly [ReadonlyArray<string>, Machine.LifecycleEvent<any>]>,
-  capabilities: InvocationCapabilities
+  capabilities: InvocationCapabilities | (() => InvocationCapabilities)
 ): ReadonlyArray<InvocationGroup> => {
   let groups: Array<InvocationGroup> | undefined
+  let resolvedCapabilities: InvocationCapabilities | undefined
+  const getCapabilities = (): InvocationCapabilities =>
+    resolvedCapabilities ??= typeof capabilities === "function" ? capabilities() : capabilities
   for (const [paths, event] of entries) {
-    const resolved = resolve(machine, configuration, paths, event, capabilities)
+    const resolved = resolve(machine, configuration, paths, event, getCapabilities)
     if (resolved.length > 0) (groups ??= []).push(...resolved)
   }
   return groups ?? noGroups

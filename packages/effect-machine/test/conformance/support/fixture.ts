@@ -46,6 +46,12 @@ export class Fixture {
   /** Called synchronously when a run starts. */
   onStart: (run: Run) => void = () => {}
 
+  /** Reads the host's currently published state and emitted count, when supported by the suite runner. */
+  hostState: () => { readonly state: string | undefined; readonly emitted: number } = () => ({
+    state: undefined,
+    emitted: 0
+  })
+
   /** Records that model code ran. */
   readonly note = (text: string): undefined => {
     this.log.push(text)

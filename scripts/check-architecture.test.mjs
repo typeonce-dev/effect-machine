@@ -272,6 +272,15 @@ test("keeps invocation semantics outside the planner and the runtime", () => {
   assert.deepEqual(rules(root), ["ARCH005", "ARCH006"])
 })
 
+test("keeps invocation outcome decisions out of host modules", () => {
+  const root = makeProject({
+    "src/internal/machine/stepHost.ts": 'import type { Outcome } from "./invocationOutcome.js"\nexport type HostOutcome = Outcome',
+    "src/internal/machine/clusterInstance.ts": 'import { decide } from "./invocationOutcome.js"\nexport const cluster = decide',
+    "src/internal/machine/invocationOutcome.ts": "export type Outcome = 1\nexport const decide = () => 1"
+  })
+  assert.deepEqual(rules(root), ["ARCH015", "ARCH015"])
+})
+
 test("detects runtime cycles while permitting type-only cycles", () => {
   const cyclic = makeProject({
     "src/a.ts": 'import { b } from "./b.js"\nexport const a = b',

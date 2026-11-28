@@ -1905,14 +1905,18 @@ The options are what the machine needs of its host:
   them, every operation on children fails the machine with `ProcessLocalError`.
 
 A host carries out each `Step` in this order: carry out `commands`, interrupt
-`stop`, publish `snapshot`, deliver `emitted`, then start `start`. Pass
-`step.state` to the next call.
+`stop`, publish `snapshot`, deliver `emitted`, start `start`, then interrupt
+`stopAfter`. Pass `step.state` to the next call.
 
 - A failed `Exit` from `send`, `start`, or `resume` means nothing happened. An
   event is rejected because its schema refused it or because the machine has
   ended, and the state you passed still holds.
-- A machine that fails or ends still returns a `Step`. Its `exit` is set, and its
-  `stop` lists every piece of work that still runs.
+- A machine that fails or ends still returns a `Step`. Its `exit` is set: when
+  it reaches a final state, `stop` lists the work of exited states (interrupted
+  before `snapshot` and `emitted`) and `stopAfter` lists the remaining work of
+  states that stayed active (interrupted after `emitted`, latest first); when it
+  fails or is stopped by its owner, `stop` lists every piece of work that still
+  runs and `stopAfter` is empty.
 - `commands` are `Send` (call `target.send(event)`), `SendToChild`, and
   `StopChild`. A command to a child names the running `Logic` or child machine
   it selects as `work`. A stopped one no longer runs, and reports nothing. With

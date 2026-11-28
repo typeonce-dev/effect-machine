@@ -15,7 +15,8 @@ const ruleDescriptions = {
   ARCH011: "Internal directories may not use barrel modules",
   ARCH012: "Internal filenames must describe their responsibility without a machine prefix",
   ARCH013: "Public implementation bindings must declare their API signature",
-  ARCH014: "The model and the Cluster host may not depend on the local runtime, directly or transitively"
+  ARCH014: "The model and the Cluster host may not depend on the local runtime, directly or transitively",
+  ARCH015: "Hosts may not decide invocation outcomes directly; only the step may"
 }
 
 const normalizePath = (path) => path.split(sep).join("/")
@@ -261,6 +262,15 @@ export const checkArchitecture = ({
     "src/internal/machine/stepHost.ts",
     "src/internal/machine/process.ts"
   ])
+  // Hosts carry steps out and must never decide invocation outcomes directly.
+  const hostModules = new Set([
+    "src/internal/machine/stepHost.ts",
+    "src/internal/machine/process.ts",
+    "src/internal/machine/atom.ts",
+    "src/internal/machine/cluster.ts",
+    "src/internal/machine/clusterInstance.ts",
+    "src/internal/machine/clusterWork.ts"
+  ])
   // Hosts a local machine, so it depends on the local runtime by design.
   const atomHostModules = new Set(["src/internal/machine/atom.ts"])
   // Every other machine internal is independent of the local runtime, so a new
@@ -475,6 +485,18 @@ export const checkArchitecture = ({
         edge.node,
         edge.source,
         `Runtime depends on higher-level module ${edge.target}`
+      ))
+    }
+    if (
+      hostModules.has(edge.source) &&
+      edge.target === "src/internal/machine/invocationOutcome.ts"
+    ) {
+      diagnostics.push(diagnostic(
+        "ARCH015",
+        edge.sourceFile,
+        edge.node,
+        edge.source,
+        `Host module depends on invocation outcome decisions in ${edge.target}`
       ))
     }
     if (

@@ -1332,6 +1332,7 @@ export interface CompiledExecutionPlan {
 }
 
 const executionPlanCache = new WeakMap<Machine.Any, CompiledExecutionPlan>()
+const referenceExecutionPlanCache = new WeakMap<Machine.Any, CompiledExecutionPlan>()
 
 const makeActiveExecutionPlan = (machine: Machine.Any): CompiledExecutionPlan => ({
   fromConfiguration: (configuration) => configuration,
@@ -1480,6 +1481,22 @@ export const selectExecutionPlanForTesting = (
   strategy: ExecutionPlanStrategy
 ): SelectedExecutionPlan => selectExecutionPlan(machine, strategy)
 
+/**
+ * The reference execution plan of `machine`, which always plans on the generic
+ * planner without indexed compilation. Cached per machine.
+ *
+ * @internal
+ */
+export const referenceExecutionPlan = (machine: Machine.Any): CompiledExecutionPlan => {
+  const cached = referenceExecutionPlanCache.get(machine)
+  if (cached !== undefined) {
+    return cached
+  }
+  const reference = makeActiveExecutionPlan(machine)
+  referenceExecutionPlanCache.set(machine, reference)
+  return reference
+}
+
 export const compileExecutionPlan = (machine: Machine.Any): CompiledExecutionPlan => {
   const cached = executionPlanCache.get(machine)
   if (cached !== undefined) {
@@ -1487,7 +1504,7 @@ export const compileExecutionPlan = (machine: Machine.Any): CompiledExecutionPla
   }
   const indexed = compileIndexedExecutionDescriptor(machine)
   const compiled = indexed === undefined
-    ? makeActiveExecutionPlan(machine)
+    ? referenceExecutionPlan(machine)
     : makeIndexedExecutionPlan(machine, indexed)
   executionPlanCache.set(machine, compiled)
   return compiled

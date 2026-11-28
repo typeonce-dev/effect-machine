@@ -152,7 +152,7 @@ export const decodeSent = (
  * @internal
  */
 export const decodeDelivered = (decode: EventDecoder | undefined, event: unknown): unknown => {
-  if (decode === undefined) return event
+  if (decode === undefined || event instanceof WorkMessage) return event
   try {
     return decode(event)
   } catch (error) {
@@ -285,7 +285,7 @@ export interface PreparedProcess<
 export interface ProcessEndpoint<in Event> {
   readonly id: string
   readonly sessionId: string
-  readonly inspectionSubject?: Inspection.Subject
+  readonly inspectionSubject?: Inspection.Subject | undefined
   readonly stop: Effect.Effect<void>
   readonly send: (event: Event) => Effect.Effect<void, StoppedError>
   readonly sendInspected?: (
@@ -293,9 +293,9 @@ export interface ProcessEndpoint<in Event> {
     source: Inspection.Subject | undefined,
     causedBy: Inspection.Causation | undefined
   ) => Effect.Effect<void, StoppedError>
-  readonly [acknowledgedSend]?: (
-    event: Event
-  ) => Effect.Effect<AcknowledgedDelivery<unknown>, unknown | StoppedError>
+  readonly [acknowledgedSend]?:
+    | ((event: Event) => Effect.Effect<AcknowledgedDelivery<unknown>, unknown | StoppedError>)
+    | undefined
 }
 
 export const isMachineTarget = (value: unknown): value is MachineTarget<unknown> =>
@@ -392,8 +392,8 @@ export interface CompiledProcessContext<State, Event> {
   readonly ownedChildren: OwnedChildRuntime
   readonly poll: () => Option.Option<Event>
   readonly pollMessage: () => Option.Option<ProcessMessage<Event>>
-  /** Marks a message delivered without the mailbox as the one in flight. */
-  readonly beginMessage: (message: ProcessMessage<Event>) => void
+  /** Marks a message delivered without the mailbox as the one in flight, and reports whether it is acknowledged. */
+  readonly beginMessage: (message: ProcessMessage<Event>) => boolean
   readonly state: () => State
   readonly completeMessage: (delivery: AcknowledgedDelivery<State>) => void
   readonly commit: (state: State) => Effect.Effect<void> | undefined
@@ -686,6 +686,7 @@ export interface ProcessRuntime {
   ) => Effect.Effect<MachineRef<any, any, any, any>, any, any>
   readonly makeChildLogic: MakeChildLogic
   readonly nextSessionId: Effect.Effect<string>
+  readonly nextSessionIdSync: () => string
   inspection?: InspectionRuntime.Runtime
 }
 
@@ -698,11 +699,15 @@ export const makeProcessRuntime = (
   // session counter and optional inspection runtime, independent of other roots.
   class Runtime implements ProcessRuntime {
     declare inspection?: InspectionRuntime.Runtime
-    readonly nextSessionId: Effect.Effect<string>
+    private sessionIdCounter = 0
+    private _nextSessionId: Effect.Effect<string> | undefined = undefined
 
-    constructor() {
-      let sessionIdCounter = 0
-      this.nextSessionId = Effect.sync(() => `machine:${sessionIdCounter++}`)
+    nextSessionIdSync(): string {
+      return `machine:${this.sessionIdCounter++}`
+    }
+
+    get nextSessionId(): Effect.Effect<string> {
+      return this._nextSessionId ??= Effect.sync(() => this.nextSessionIdSync())
     }
 
     get start(): StartProcess {
@@ -814,7 +819,7 @@ export interface StartInternalOptions {
     ref: MachineRef<any, any, any, any>,
     requestStop: Effect.Effect<void>
   ) => Effect.Effect<void>
-  readonly onReadySync?: (ref: MachineRef<any, any, any, any>) => boolean
+  readonly onReadySync?: ((ref: MachineRef<any, any, any, any>) => boolean) | undefined
   readonly onStop?: Effect.Effect<void>
   /** Runs synchronously once the process has terminated, with its reference. */
   readonly onStopSync?: (ref: MachineRef<any, any, any, any>) => void
@@ -860,10 +865,6 @@ interface OwnedChildSpawnOptions {
     isCurrent: () => boolean,
     snapshot: Extract<RuntimeSnapshot<any, any, any>, { readonly status: "active" }>
   ) => Effect.Effect<void>
-  readonly sendParent: (
-    isCurrent: () => boolean,
-    event: unknown
-  ) => Effect.Effect<void, StoppedError>
   readonly programKind?: Inspection.ProgramInvocation["kind"]
 }
 
@@ -896,15 +897,76 @@ export interface ChildRuntime {
   readonly owned: OwnedChildRuntime
 }
 
+/**
+ * Parent endpoint exposed to an owned invocation. Prototype getters and methods
+ * keep each running child free of per-child parent endpoint closures.
+ */
+class OwnedChildParent implements ProcessEndpoint<unknown> {
+  startedChild: MachineRef<any, any, any, any> | undefined = undefined
+
+  constructor(
+    readonly owner: OwnedChildRuntimeImpl,
+    readonly childId: string,
+    readonly token: symbol,
+    readonly ownerKey: string
+  ) {}
+
+  get id(): string {
+    return this.owner.self.id
+  }
+
+  get sessionId(): string {
+    return this.owner.self.sessionId
+  }
+
+  get inspectionSubject(): Inspection.Subject | undefined {
+    return this.owner.self.inspectionSubject
+  }
+
+  get stop(): Effect.Effect<void> {
+    return this.owner.self.stop
+  }
+
+  isCurrent(): boolean {
+    const entry = this.owner.registry.children.get(this.childId)
+    return entry?.token === this.token && entry.ownerKey === this.ownerKey && entry.ownerActive === true
+  }
+
+  unregister(): void {
+    unregisterChild(this.owner.registry, this.childId, this.token)
+  }
+
+  send(event: unknown): Effect.Effect<void, StoppedError> {
+    return this.isCurrent() ? this.owner.self.send(event) : Effect.void
+  }
+
+  sendInspected(
+    event: unknown,
+    source: Inspection.Subject | undefined,
+    causedBy: Inspection.Causation | undefined
+  ): Effect.Effect<void, StoppedError> {
+    return this.isCurrent() ? sendEndpoint(this.owner.self, event, source, causedBy) : Effect.void
+  }
+
+  get [acknowledgedSend]():
+    | ((event: unknown) => Effect.Effect<AcknowledgedDelivery<unknown>, unknown | StoppedError>)
+    | undefined
+  {
+    const send = this.owner.sendAcknowledged
+    if (send === undefined) return undefined
+    return (event: unknown) => this.isCurrent() ? send(event) : Effect.interrupt
+  }
+}
+
 class OwnedChildRuntimeImpl implements OwnedChildRuntime {
   private scopedServices: Context.Context<any> | undefined
 
   constructor(
-    private readonly registry: ChildRegistry,
-    private readonly self: ProcessEndpoint<any>,
+    readonly registry: ChildRegistry,
+    readonly self: ProcessEndpoint<any>,
     private readonly runtime: ProcessRuntime,
     private readonly services?: Context.Context<any>,
-    private readonly sendAcknowledged?: (
+    readonly sendAcknowledged?: (
       event: unknown
     ) => Effect.Effect<AcknowledgedDelivery<unknown>, unknown | StoppedError>
   ) {}
@@ -926,96 +988,78 @@ class OwnedChildRuntimeImpl implements OwnedChildRuntime {
     options: OwnedChildSpawnOptions
   ): Effect.Effect<void, any, any> {
     const token = Symbol()
-    let startedChild: MachineRef<any, any, any, any> | undefined
-    const isCurrent = (): boolean => {
-      const entry = this.registry.children.get(options.id)
-      return entry?.token === token && entry.ownerKey === options.key && entry.ownerActive === true
-    }
+    const id = options.id
+    const key = options.key
+    const onOutcome = options.onOutcome
+    const onSnapshot = options.onSnapshot
+    const parent = new OwnedChildParent(this, id, token, key)
     return Effect.suspend(() => {
       if (this.registry.closed) return Effect.interrupt
-      if (this.has(options.key) || this.registry.children.has(options.id)) {
+      if (this.registry.children.size > 0 && (this.has(key) || this.registry.children.has(id))) {
         return Effect.fail(new ChildAlreadyExistsError({ id: options.duplicateId }))
       }
       const logic = typeof source === "function"
         ? source()
         : this.runtime.makeChildLogic(source.child.machine, source.input?.())
+      const descriptor = typeof source === "function" ? undefined : source.child
       const scope = this.registry.scope ??= Scope.makeUnsafe("parallel")
-      this.registry.children.set(options.id, {
+      this.registry.children.set(id, {
         _tag: "Starting",
         token,
-        ownerKey: options.key,
+        ownerKey: key,
         ownerActive: true
       })
-      const parent: ProcessEndpoint<unknown> = {
-        ...this.self,
-        send: (event) => options.sendParent(isCurrent, event),
-        sendInspected: (event, source, causedBy) =>
-          isCurrent() ? sendEndpoint(this.self, event, source, causedBy) : Effect.void,
-        ...(this.sendAcknowledged === undefined
-          ? undefined
-          : {
-            [acknowledgedSend]: (event: unknown) =>
-              isCurrent()
-                ? this.sendAcknowledged!(event)
-                : Effect.interrupt
-          })
-      }
-      const startOptions: StartInternalOptions = {
+      const isCurrent = () => parent.isCurrent()
+      const startOptions: { -readonly [K in keyof StartInternalOptions]: StartInternalOptions[K] } = {
         detached: true,
-        id: options.id,
-        sendParent: (event) => options.sendParent(isCurrent, event),
-        onOutcome: (outcome) => options.onOutcome(isCurrent, outcome, startedChild?.sessionId),
-        ...(options.onSnapshot === undefined
+        id,
+        sendParent: (event) => parent.send(event),
+        onOutcome: (outcome) => onOutcome(isCurrent, outcome, parent.startedChild?.sessionId),
+        ...(onSnapshot === undefined
           ? undefined
-          : { onSnapshot: (snapshot) => options.onSnapshot!(isCurrent, snapshot) }),
+          : { onSnapshot: (snapshot) => onSnapshot(isCurrent, snapshot) }),
         onReadySync: (child) => {
-          startedChild = child
-          return registerChild(
-            this.registry,
-            options.id,
-            token,
-            child,
-            typeof source === "function" ? undefined : source.child
-          )
+          parent.startedChild = child
+          startOptions.onReadySync = undefined
+          return registerChild(this.registry, id, token, child, descriptor)
         },
-        onStopSync: () => unregisterChild(this.registry, options.id, token),
+        onStopSync: () => parent.unregister(),
         skipStoppedOutcome: true,
         parent,
         runtime: this.runtime,
-        origin: { _tag: "Invoke", ownerPath: options.path, invokeId: options.duplicateId },
-        ...(options.programKind === undefined || this.runtime.inspection === undefined ||
-            this.self.inspectionSubject === undefined
+        ...(this.runtime.inspection === undefined
           ? undefined
           : {
-            programInvocation: {
-              id: options.duplicateId,
-              owner: this.self.inspectionSubject,
-              ownerPath: options.path,
-              kind: options.programKind
-            }
+            origin: { _tag: "Invoke" as const, ownerPath: options.path, invokeId: options.duplicateId },
+            ...(options.programKind === undefined || this.self.inspectionSubject === undefined
+              ? undefined
+              : {
+                programInvocation: {
+                  id: options.duplicateId,
+                  owner: this.self.inspectionSubject,
+                  ownerPath: options.path,
+                  kind: options.programKind
+                }
+              })
           })
       }
       const execution = logic.execution
-      const synchronous = this.services !== undefined && options.onSnapshot === undefined &&
+      const synchronous = this.services !== undefined && onSnapshot === undefined &&
         execution?._tag === "Compiled" && execution.childless && execution.drain._tag === "Owned" &&
         execution.initialSync !== undefined
       const start = synchronous
-        ? Effect.flatMap(
-          this.runtime.nextSessionId,
-          (sessionId) =>
-            this.runtime.startCompiledSync(
-              logic,
-              startOptions,
-              this.scopedServices ??= Context.add(this.services!, Scope.Scope, scope),
-              sessionId
-            )
+        ? this.runtime.startCompiledSync(
+          logic,
+          startOptions,
+          this.scopedServices ??= Context.add(this.services, Scope.Scope, scope),
+          this.runtime.nextSessionIdSync()
         )
         : this.runtime.start(logic, startOptions)
       const guarded = start.pipe(
         Effect.onExit((exit) => {
           if (Exit.isSuccess(exit)) return Effect.void
-          unregisterChild(this.registry, options.id, token)
-          return startedChild === undefined ? Effect.void : startedChild.stop
+          parent.unregister()
+          return parent.startedChild === undefined ? Effect.void : parent.startedChild.stop
         })
       )
       return (synchronous ? guarded : Scope.provide(guarded, scope)).pipe(Effect.asVoid)

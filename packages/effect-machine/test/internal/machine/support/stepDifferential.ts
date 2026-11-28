@@ -17,6 +17,7 @@
 import { assert } from "@effect/vitest"
 import { Cause, Duration, Effect, Exit } from "effect"
 import { Machine } from "../../../../src/index.js"
+import * as ExecutionPlan from "../../../../src/internal/machine/executionPlan.js"
 import * as Step from "../../../../src/internal/machine/step.js"
 
 /** Selects one running piece of work, by the same rule in every variant. */
@@ -107,6 +108,7 @@ const stepData = (step: Step.Step<any>): unknown => ({
   ),
   stop: step.stop.map(workKey),
   start: step.start.map(workKey),
+  stopAfter: step.stopAfter.map(workKey),
   running: step.running.map(workKey),
   exit: step.exit === undefined ? undefined : renderExit(step.exit)
 })
@@ -133,14 +135,14 @@ const makeVariant = (
   options: Options,
   name: string,
   ownership: Step.Ownership,
-  planner: "Compiled" | "Reference",
+  selectPlan: (machine: Machine.Machine.Any) => ExecutionPlan.CompiledExecutionPlan,
   replays: boolean
 ): Variant => {
   const subject = options.make()
   return {
     name,
     subject,
-    step: Step.makeForTesting(subject.machine, { self }, ownership, planner),
+    step: Step.makeForTesting(subject.machine, { self }, ownership, selectPlan(subject.machine)),
     replays,
     latest: undefined,
     pending: undefined,
@@ -254,12 +256,12 @@ const flush = (variants: ReadonlyArray<Variant>): void => {
  */
 export const verifyStepStrategies = (options: Options): number => {
   const variants = [
-    makeVariant(options, "compiled persistent", "Persistent", "Compiled", false),
-    makeVariant(options, "reference persistent", "Persistent", "Reference", false),
-    makeVariant(options, "compiled owned", "Owned", "Compiled", false),
-    makeVariant(options, "reference owned", "Owned", "Reference", false),
-    makeVariant(options, "compiled persistent, kept", "Persistent", "Compiled", true),
-    makeVariant(options, "reference persistent, kept", "Persistent", "Reference", true)
+    makeVariant(options, "compiled persistent", "Persistent", ExecutionPlan.compileExecutionPlan, false),
+    makeVariant(options, "reference persistent", "Persistent", ExecutionPlan.referenceExecutionPlan, false),
+    makeVariant(options, "compiled owned", "Owned", ExecutionPlan.compileExecutionPlan, false),
+    makeVariant(options, "reference owned", "Owned", ExecutionPlan.referenceExecutionPlan, false),
+    makeVariant(options, "compiled persistent, kept", "Persistent", ExecutionPlan.compileExecutionPlan, true),
+    makeVariant(options, "reference persistent, kept", "Persistent", ExecutionPlan.referenceExecutionPlan, true)
   ]
   let now = 0
   let taken = 0

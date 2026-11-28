@@ -872,7 +872,7 @@ export const make = <R>(options: Options<R>): Effect.Effect<ClusterInstance<R>, 
         if (!exited.includes(work.path)) progress = ClusterProgress.settle(progress, work)
       }
       progress = ClusterProgress.exit(progress, exited)
-      const stops = stopsOf(before, planned.steps.flatMap((step) => step.stop))
+      const stops = stopsOf(before, planned.steps.flatMap((step) => [...step.stop, ...step.stopAfter]))
       if (last.exit !== undefined) {
         return { progress: ClusterProgress.stopChildren(ClusterProgress.cancelTimers(progress)), stops, starts: [] }
       }
@@ -1397,14 +1397,21 @@ export const make = <R>(options: Options<R>): Effect.Effect<ClusterInstance<R>, 
     ): Effect.Effect<{ readonly key: Checkpoint.InvocationKey; readonly cause: Cause.Cause<unknown> } | undefined> =>
       Effect.suspend(() => {
         if (work.current?.revision === current.revision) return Effect.succeed(undefined)
-        if (current._tag !== "Active" || current.step === undefined) return Effect.as(work.stopAll, undefined)
-        const state = current.step
         // A step from the state of the running work stops and starts what it
-        // lists. Any other state starts all of its work.
+        // lists, in the step's order (`stop`, then `stopAfter` when terminal).
         const continued = stored?.step !== undefined && stored.from !== undefined &&
             work.current?.state === stored.from
           ? stored.step
           : undefined
+        if (current._tag !== "Active" || current.step === undefined) {
+          if (continued === undefined) return Effect.as(work.stopAll, undefined)
+          return work.stop(continued.stop).pipe(
+            Effect.andThen(work.stop(continued.stopAfter)),
+            Effect.andThen(work.stopAll),
+            Effect.as(undefined)
+          )
+        }
+        const state = current.step
         return (continued === undefined ? work.stopAll : work.stop(continued.stop)).pipe(
           Effect.andThen(Effect.suspend(() => {
             work.current = { revision: current.revision, state }

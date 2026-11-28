@@ -10,22 +10,25 @@
  * reports, so work of an earlier entry, of a step that was not kept, or of a
  * machine before it resumed, is never taken for the work that runs.
  *
- * A step plans with the execution plan of its machine, `compileExecutionPlan`,
- * which the compiled local runtime uses too: an indexed kernel for the machines
- * and events it covers, and the reference planner for anything else. The choice
- * is made once per machine.
+ * A step plans with the execution plan passed to its kernel — normally
+ * `compileExecutionPlan` (an indexed kernel for the machines and events it
+ * covers, and the reference planner for anything else), or
+ * `referenceExecutionPlan` when a caller forces the reference planner.
  *
  * A step function has an {@link Ownership}. A `"Persistent"` step, which
  * `Machine.toStep` returns, takes and returns immutable state values. An
  * `"Owned"` step, for a host that keeps only its latest state, takes each state
- * over and may update its storage in place. Both are one implementation, which
- * differs only in whether a plan copies or updates what it writes.
+ * over and may update its storage in place. See `build` for the full list of
+ * differences between the two ownerships.
  *
  * A host applies a step in one order, as the local host in `stepHost.ts`
- * does: commands, the work of exited states, the new state, emitted events, and
- * the work of entered states. A step calls no user code for the work it lists:
- * each piece of work evaluates its source and its input mapper when its host
- * starts it, at most once, inside its own startup failure boundary.
+ * does: commands, `stop` (the work of exited states, or all work when the
+ * machine fails or is stopped), the new state, emitted events, `start` (the
+ * work of entered states), and `stopAfter` (remaining work of states that
+ * stayed active when the machine reached a final state). A step calls no user
+ * code for the work it lists: each piece of work evaluates its source and its
+ * input mapper when its host starts it, at most once, inside its own startup
+ * failure boundary.
  *
  * @since 0.48.0
  */
@@ -200,35 +203,23 @@ interface PublishedMicrostep {
 }
 
 /**
- * The machine of a step function, the plan it steps with, and the host it runs
- * on: what its transitions address, and the children its work acts on. A host
- * builds one for each machine it runs, and every state of that machine carries
- * it. What work needs of it is built when work first needs it, so a machine
- * that invokes nothing holds only these fields.
+ * Shared planning host base: holds only the machine and execution plan, so
+ * subclasses such as the local host can expose their scope's targets and
+ * children from the prototype without duplicating own slots.
  *
  * @internal
  */
-export class Planning implements Configuration.PlanningMachineReferences {
-  #services: Context.Context<MachineRuntime | ChildMachineRuntime> | undefined
-
+export abstract class PlanningBase implements Configuration.PlanningMachineReferences {
   constructor(
     readonly machine: Machine.Any,
-    readonly plan: ExecutionPlan.CompiledExecutionPlan,
-    readonly self: MachineTarget<any>,
-    readonly parent: MachineTarget<any> | undefined,
-    /** The children of the machine, or `undefined` for a host that owns them itself. */
-    children: Children | undefined,
-    /**
-     * Whether the host runs work inside the services of this machine already,
-     * as the local runtime runs work in processes of the machine, so work is
-     * not provided them again.
-     */
-    readonly ambient = false
-  ) {
-    this.children = children ?? (this as unknown as Children)
-  }
+    readonly plan: ExecutionPlan.CompiledExecutionPlan
+  ) {}
 
-  readonly children: Children;
+  abstract readonly self: MachineTarget<any>
+  abstract readonly parent: MachineTarget<any> | undefined
+  abstract readonly children: Children
+  abstract readonly ambient: boolean
+  abstract readonly services: Context.Context<MachineRuntime | ChildMachineRuntime>;
 
   // A host is compared by identity: hashing a state, as a failure that holds one
   // may be hashed, never reads the targets of the host.
@@ -243,6 +234,38 @@ export class Planning implements Configuration.PlanningMachineReferences {
   /** What the source and input mapper of work receive, built for each entry that resolves work. */
   get capabilities(): InvocationResolution.InvocationCapabilities {
     return { self: this.self, parent: this.parent, children: childOwnerOf(this.children) }
+  }
+}
+
+/**
+ * The machine of a step function, the plan it steps with, and the host it runs
+ * on: what its transitions address, and the children its work acts on. A host
+ * builds one for each machine it runs, and every state of that machine carries
+ * it. What work needs of it is built when work first needs it, so a machine
+ * that invokes nothing holds only these fields.
+ *
+ * @internal
+ */
+export class Planning extends PlanningBase {
+  #services: Context.Context<MachineRuntime | ChildMachineRuntime> | undefined
+  readonly children: Children
+
+  constructor(
+    machine: Machine.Any,
+    plan: ExecutionPlan.CompiledExecutionPlan,
+    readonly self: MachineTarget<any>,
+    readonly parent: MachineTarget<any> | undefined,
+    /** The children of the machine, or `undefined` for a host that owns them itself. */
+    children: Children | undefined,
+    /**
+     * Whether the host runs work inside the services of this machine already,
+     * as the local runtime runs work in processes of the machine, so work is
+     * not provided them again.
+     */
+    readonly ambient = false
+  ) {
+    super(machine, plan)
+    this.children = children ?? (this as unknown as Children)
   }
 
   /** The services through which work acts on the children of this machine. */
@@ -279,7 +302,7 @@ export class State<O extends Ownership = "Persistent"> {
   #handedOver = false
 
   constructor(
-    readonly planning: Planning,
+    readonly planning: PlanningBase,
     /** The execution state of the plan, or `undefined` for a state that rests. */
     execution: unknown,
     configuration: Configuration.ActiveConfiguration | undefined,
@@ -301,17 +324,23 @@ export class State<O extends Ownership = "Persistent"> {
 
   /** The execution state of the plan. Building it again from the snapshot may throw. */
   get execution(): unknown {
-    return this.#execution ??= this.planning.plan.fromConfiguration(this.configuration)
+    const execution = this.#execution
+    return execution !== undefined
+      ? execution
+      : (this.#execution = this.planning.plan.fromConfiguration(this.configuration))
   }
 
   get configuration(): Configuration.ActiveConfiguration {
-    return this.#configuration ??= this.#execution === undefined
+    const configuration = this.#configuration
+    if (configuration !== undefined) return configuration
+    return this.#configuration = this.#execution === undefined
       ? Configuration.normalizeConfigurationSync(this.planning.machine, this.#snapshot!)
       : this.planning.plan.toConfiguration(this.#execution)
   }
 
   get snapshot(): Machine.Snapshot<any> {
-    return this.#snapshot ??= this.planning.plan.snapshot(this.#execution)
+    const snapshot = this.#snapshot
+    return snapshot !== undefined ? snapshot : (this.#snapshot = this.planning.plan.snapshot(this.#execution))
   }
 
   /** This state with other running work, keeping what was read of it. */
@@ -324,9 +353,38 @@ export class State<O extends Ownership = "Persistent"> {
     return new State(this.planning, undefined, undefined, this.snapshot, this.running, this.runs, this.exit)
   }
 
+  /** Updates an owned state in place to rest without allocating a new wrapper. */
+  restInPlace(): this {
+    if (this.#handedOver) {
+      throw new Error(
+        "An owned MachineStep state was reused after it was handed over to a step: never reuse an owned state after passing it"
+      )
+    }
+    this.#snapshot ??= this.planning.plan.snapshot(this.#execution)
+    this.#execution = undefined
+    this.#configuration = undefined
+    return this
+  }
+
+  /** Updates an owned state's execution and snapshot in place when a move needs no new state wrapper. */
+  replaceExecution(execution: unknown, snapshot: Machine.Snapshot<any>): void {
+    this.#execution = execution
+    this.#configuration = undefined
+    this.#snapshot = snapshot
+  }
+
   /** What was built of this state, without building anything. */
   get built(): { readonly execution: unknown; readonly configuration: Configuration.ActiveConfiguration | undefined } {
     return { execution: this.#execution, configuration: this.#configuration }
+  }
+
+  /** Checks that an owned state has not been handed over, without marking it handed over. */
+  assertNotHandedOver(): void {
+    if (this.#handedOver) {
+      throw new Error(
+        "An owned MachineStep state was reused after it was handed over to a step: never reuse an owned state after passing it"
+      )
+    }
   }
 
   /**
@@ -335,11 +393,7 @@ export class State<O extends Ownership = "Persistent"> {
    * may write it in place. Handing over a state twice throws.
    */
   handOverNeverReuse(): this {
-    if (this.#handedOver) {
-      throw new Error(
-        "An owned MachineStep state was reused after it was handed over to a step: never reuse an owned state after passing it"
-      )
-    }
+    this.assertNotHandedOver()
     this.#handedOver = true
     return this
   }
@@ -365,9 +419,15 @@ const noPaths: Paths = { exited: empty, entered: empty }
 class InitialPaths implements Paths {
   #entered: ReadonlyArray<string> | undefined
   readonly exited: ReadonlyArray<string> = empty
-  constructor(private readonly machine: Machine.Any, private readonly paths: () => ReadonlyArray<string>) {}
+  constructor(
+    private readonly machine: Machine.Any,
+    private readonly paths: ReadonlyArray<string> | (() => ReadonlyArray<string>)
+  ) {}
   get entered(): ReadonlyArray<string> {
-    return this.#entered ??= Planner.sortEntryPaths(this.machine, this.paths())
+    return this.#entered ??= Planner.sortEntryPaths(
+      this.machine,
+      typeof this.paths === "function" ? this.paths() : this.paths
+    )
   }
 }
 
@@ -396,6 +456,7 @@ export class Step<O extends Ownership = "Persistent"> {
     readonly commands: ReadonlyArray<Command>,
     readonly stop: ReadonlyArray<Work>,
     readonly start: ReadonlyArray<Work>,
+    readonly stopAfter: ReadonlyArray<Work> = empty,
     /** The paths of an initial step, which its microsteps do not list. Read from the microsteps otherwise. */
     paths?: Paths
   ) {
@@ -487,10 +548,23 @@ export interface MachineStep<O extends Ownership = "Persistent"> {
 export type OwnedMachineStep = MachineStep<"Owned">
 
 /**
- * The step functions of a machine, built once for each machine, ownership and
- * planner, for every host that runs it. A state carries the {@link Planning}
- * of its host, so only `start` and `resume`, which take no state, are passed
- * one.
+ * The step functions of a machine, built once for each `(ownership, plan)`
+ * pair, for every host that runs it. A state carries the {@link PlanningBase}
+ * of its host, so only `start`, `resume`, and `fromSnapshot`, which take no
+ * state, are passed one.
+ *
+ * Host-level optimizations on this kernel:
+ * - `retain`: passing `retain: false` to `start`, `sendDecoded`, `settle`,
+ *   `element`, or `report` tells the step that its host reads no microstep
+ *   (only `snapshot`, `exited`, `entered`, `commands`, `emitted`, work, and
+ *   `exit`). An `"Owned"` plan may write in place without retaining
+ *   transitions, and `start` takes `plan.initial` when available.
+ * - `ambient`: on {@link PlanningBase}, `ambient: true` tells work accessors
+ *   that the host runs work inside the machine's own services already, so work
+ *   does not wrap effects/streams/logic with `planning.services` again.
+ * - `move`: unretained fast path for a host that commits snapshots directly.
+ * - `rest` and `fromSnapshot`: let an idle host drop execution storage and
+ *   rebuild it from the published snapshot when the next message arrives.
  *
  * @internal
  */
@@ -505,27 +579,57 @@ export interface Kernel<O extends Ownership>
    */
   readonly sendDecoded: (state: State<O>, event: Machine.EventOf<any>, retain?: boolean) => Step<O>
   /**
-   * Plans a decoded event whose microsteps no one reads, as `sendDecoded`
-   * without `retain` does. A step that only moves the machine to a new state,
-   * with no command, emitted event, work or end, is returned as that state, so
-   * a host that applies it allocates no step: the state passed in when the
-   * event changed nothing, and a new state otherwise.
+   * Plans a decoded event whose microsteps no one reads, as `sendDecoded` with
+   * `retain: false` does, for a host that commits snapshots directly.
+   *
+   * - Returns `undefined` when the event changed nothing or the machine has
+   *   already ended (an `"Owned"` state remains live).
+   * - When a childless machine only moves to a new state (no commands,
+   *   emissions, or end): an `"Owned"` kernel updates `state` in place and
+   *   returns the new snapshot with no `State` or `Step` allocation (keeping
+   *   `state` live); a `"Persistent"` kernel leaves `state` untouched and
+   *   returns a `Step` holding the new state.
+   * - Otherwise (invoking machine, commands, emissions, completion, or throw)
+   *   returns a `Step`, handing an `"Owned"` `state` over unless the step
+   *   returned `state` unchanged.
    */
-  readonly move: (state: State<O>, event: Machine.EventOf<any>) => State<O> | Step<O>
+  readonly move: (
+    state: State<O>,
+    event: Machine.EventOf<any>
+  ) => Machine.Snapshot<any> | Step<O> | undefined
   readonly settle: (state: State<O>, work: Work, exit: Exit.Exit<unknown, unknown>, retain?: boolean) => Step<O>
   readonly element: (state: State<O>, work: Work, element: unknown, retain?: boolean) => Step<O>
   readonly report: (state: State<O>, work: Work, snapshot: unknown, retain?: boolean) => Step<O>
+  /** Whether `work` observes active snapshots (so a host subscribes to them). */
+  readonly observesSnapshots: (work: Work) => boolean
   /**
-   * Starts the machine with `input`. Without `retain`, a machine that the
-   * execution plan starts itself starts there, and its step lists no microstep.
+   * The invocation event that `settle` will plan for `exit`, for a host that
+   * attaches inspection causation to its mailbox message, or `undefined` when
+   * `settle` fails the machine directly or ignores the result.
+   */
+  readonly settleEvent: (work: Work, exit: Exit.Exit<unknown, unknown>) => unknown
+  /**
+   * The invocation event that `element` will plan for `value`, for inspection
+   * causation, or `undefined` when ignored.
+   */
+  readonly elementEvent: (work: Work, value: unknown) => unknown
+  /**
+   * The invocation event that `report` will plan for `snapshot`, for inspection
+   * causation, or `undefined` when ignored.
+   */
+  readonly snapshotEvent: (work: Work, snapshot: unknown) => unknown
+  /**
+   * Starts the machine with `input`. With `retain: false`, a machine that
+   * `plan.initial` covers starts directly on the plan and its step lists no
+   * microsteps; `exited`, `entered`, `snapshot`, work, and `exit` stay equal.
    */
   readonly start: (
-    planning: Planning,
+    planning: PlanningBase,
     input: ReadonlyArray<unknown>,
     retain?: boolean
   ) => Exit.Exit<Step<O>, unknown>
   readonly resume: (
-    planning: Planning,
+    planning: PlanningBase,
     snapshot: Machine.Snapshot<any>,
     progress?: ReadonlyArray<Progress>
   ) => Exit.Exit<Step<O>, unknown>
@@ -536,11 +640,12 @@ export interface Kernel<O extends Ownership>
    * invokes work, whose work a snapshot does not hold, and for a snapshot that
    * does not normalize.
    */
-  readonly fromSnapshot: (planning: Planning, snapshot: Machine.Snapshot<any>) => State<O>
+  readonly fromSnapshot: (planning: PlanningBase, snapshot: Machine.Snapshot<any>) => State<O>
   /**
    * The state as it rests, for a host that keeps a machine idle: its snapshot,
    * its work and its runs. A later step builds its execution state again from
-   * the snapshot. An owned state is handed over.
+   * the snapshot. `"Persistent"` returns a new resting state; `"Owned"` clears
+   * execution and configuration storage in place and returns the same state.
    */
   readonly rest: (state: State<O>) => State<O>
 }
@@ -560,7 +665,7 @@ class WorkOf {
   constructor(
     invocation: InvocationResolution.ResolvedInvocation,
     readonly run: number,
-    private readonly planning: Planning
+    private readonly planning: PlanningBase | undefined
   ) {
     this[WorkTypeId] = invocation
   }
@@ -615,7 +720,7 @@ class WorkOf {
   /** Work acts on the children of its machine through the services of its host. */
   private provide<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, unknown> {
     const planning = this.planning
-    return planning.ambient
+    return planning === undefined || planning.ambient
       ? effect
       : Effect.updateContext(effect, (context: Context.Context<unknown>) => Context.merge(context, planning.services))
   }
@@ -637,7 +742,7 @@ class WorkOf {
     return this.evaluate((invocation: InvocationResolution.StreamInvocation) => {
       const planning = this.planning
       const stream = Stream.scoped(invocation.stream())
-      return planning.ambient
+      return planning === undefined || planning.ambient
         ? stream
         : Stream.updateContext(stream, (context: Context.Context<unknown>) => Context.merge(context, planning.services))
     })
@@ -646,7 +751,7 @@ class WorkOf {
   logic(): Exit.Exit<AnyLogic> {
     return this.evaluate((invocation: InvocationResolution.LogicInvocation) => {
       const scoped = LogicScope.scoped(invocation.logic())
-      if (this.planning.ambient) return scoped
+      if (this.planning === undefined || this.planning.ambient) return scoped
       return {
         initial: (context) => this.provide(scoped.initial(context)),
         run: (context) => this.provide(scoped.run(context))
@@ -734,11 +839,50 @@ const invokingPaths = (machine: Machine.Any): ReadonlySet<string> => {
   return paths
 }
 
+const observesSnapshots = (work: Work): boolean => work[WorkTypeId].channels.snapshot
+
+const settleEvent = (work: Work, exit: Exit.Exit<unknown, unknown>): unknown => {
+  const decision = InvocationOutcome.decide(work[WorkTypeId], { current: true }, InvocationOutcome.fromExit(exit))
+  return decision._tag === "Deliver" ? decision.event : undefined
+}
+
+const elementEvent = (work: Work, value: unknown): unknown => {
+  const invocation = work[WorkTypeId]
+  if (invocation._tag !== "Stream") return undefined
+  const decision = InvocationOutcome.decideElement(invocation, { current: true }, value)
+  return decision._tag === "Deliver" ? decision.event : undefined
+}
+
+const snapshotEvent = (work: Work, snapshot: unknown): unknown => {
+  const invocation = work[WorkTypeId]
+  if (invocation._tag !== "Logic" && invocation._tag !== "Child") return undefined
+  const decision = InvocationOutcome.decideSnapshot(invocation, { current: true }, {
+    status: "active",
+    state: snapshot
+  })
+  return decision._tag === "Deliver" ? decision.event : undefined
+}
+
 /**
  * The step functions of `machine`, which plan with `plan` and take states of
- * `ownership`. The ownership is passed to every plan, which copies what it
- * writes in a persistent state and writes an owned one in place: that is the
- * only difference between the two.
+ * `ownership`. Every difference between `"Owned"` and `"Persistent"` lives here:
+ *
+ * 1. **Execution-state writes**: `ownership` is passed to `plan.planDecoded`
+ *    (a `"Persistent"` plan copies what it writes; an `"Owned"` flat indexed
+ *    plan writes active values in place, restoring them on throw).
+ * 2. **Handover enforcement**: `"Owned"` marks a passed state handed over so
+ *    reusing it throws, giving it back only when a step returns that exact
+ *    state unchanged or refuses the event.
+ * 3. **Retained configuration in `enter`**: `"Owned"` drops the resolved
+ *    `ActiveConfiguration` after resolving invocations so idle or subsequent
+ *    steps do not retain it; `"Persistent"` keeps it on the state.
+ * 4. **Resting (`rest`)**: `"Owned"` clears execution and configuration storage
+ *    in place on the state (`restInPlace`); `"Persistent"` allocates a new
+ *    resting `State`.
+ * 5. **Unretained childless moves (`move`)**: when a childless machine only
+ *    moves to a new state (no commands, emissions, or end), `"Owned"` updates
+ *    `state` in place and returns its new `Snapshot` directly; `"Persistent"`
+ *    returns a `Step` with a fresh `State`.
  */
 const build = <O extends Ownership>(
   machine: Machine.Any,
@@ -747,13 +891,14 @@ const build = <O extends Ownership>(
 ): Kernel<O> => {
   // A machine that invokes no work runs none, so its steps track none.
   const invoking = invokingPaths(machine)
+  const decodeEvent = Protocol.makeEventDecoderSync(machine)
 
   /** Describes one invocation, without calling any of its user code. */
   const describe = (
-    planning: Planning,
+    planning: PlanningBase,
     invocation: InvocationResolution.ResolvedInvocation,
     run: number
-  ): Work => new WorkOf(invocation, run, planning) as unknown as Work
+  ): Work => new WorkOf(invocation, run, planning.ambient ? undefined : planning) as unknown as Work
 
   /**
    * Commands of a transition, as data, in order. A command that selects a
@@ -803,7 +948,7 @@ const build = <O extends Ownership>(
 
   /** The logical state that a step reached, and what was built of it already. */
   interface Reached {
-    readonly planning: Planning
+    readonly planning: PlanningBase
     readonly execution: unknown
     readonly configuration: Configuration.ActiveConfiguration | undefined
     readonly snapshot: Machine.Snapshot<any> | undefined
@@ -811,7 +956,7 @@ const build = <O extends Ownership>(
   }
 
   const reached = (
-    planning: Planning,
+    planning: PlanningBase,
     execution: unknown,
     configuration: Configuration.ActiveConfiguration | undefined,
     snapshot: Machine.Snapshot<any> | undefined,
@@ -819,14 +964,17 @@ const build = <O extends Ownership>(
   ): Reached => ({ planning, execution, configuration, snapshot, runs })
 
   /**
-   * A machine that ends in a step stops all of its work. `next` is the state the
-   * step reached, or the state before it when the step could not be applied.
+   * A machine that ends in a step stops all of its work: `stop` before
+   * publishing the final state, and `stopAfter` after publishing and delivering
+   * emitted events. `next` is the state the step reached, or the state before
+   * it when the step could not be applied.
    */
   const ended = (
     next: Reached,
     stop: ReadonlyArray<Work>,
     exit: Exit.Exit<unknown, unknown>,
-    published: Published = nothing
+    published: Published = nothing,
+    stopAfter: ReadonlyArray<Work> = empty
   ): Step<O> =>
     new Step(
       new State<O>(next.planning, next.execution, next.configuration, next.snapshot, empty, next.runs, exit),
@@ -836,6 +984,7 @@ const build = <O extends Ownership>(
       published.commands,
       stop,
       empty,
+      stopAfter,
       published.paths
     )
 
@@ -869,7 +1018,12 @@ const build = <O extends Ownership>(
     if (entered.some(([paths]) => paths.some((path) => invoking.has(path)))) {
       configuration ??= plan.toConfiguration(next.execution)
       for (
-        const group of InvocationResolution.resolveEntries(machine, configuration, entered, next.planning.capabilities)
+        const group of InvocationResolution.resolveEntries(
+          machine,
+          configuration,
+          entered,
+          () => next.planning.capabilities
+        )
       ) {
         const run = runs++
         for (const invocation of group.invocations) {
@@ -904,6 +1058,7 @@ const build = <O extends Ownership>(
       published.commands,
       stop,
       start ?? empty,
+      empty,
       published.paths
     )
   }
@@ -912,26 +1067,12 @@ const build = <O extends Ownership>(
    * Plans one event on a state that runs `running`: a public event that `send`
    * decoded, or the invocation event of a result.
    */
-  function advance(
+  const advance = (
     state: State<O>,
     running: ReadonlyArray<Work>,
     event: Machine.EventOf<any> | InvocationEvent.InvocationEvent,
     retain: boolean
-  ): Step<O>
-  function advance(
-    state: State<O>,
-    running: ReadonlyArray<Work>,
-    event: Machine.EventOf<any> | InvocationEvent.InvocationEvent,
-    retain: false,
-    bare: true
-  ): State<O> | Step<O>
-  function advance(
-    state: State<O>,
-    running: ReadonlyArray<Work>,
-    event: Machine.EventOf<any> | InvocationEvent.InvocationEvent,
-    retain: boolean,
-    bare = false
-  ): State<O> | Step<O> {
+  ): Step<O> => {
     let planned: ExecutionPlan.ExecutionMacrostep
     try {
       // A step publishes its microsteps, so a plan retains them unless its host reads none.
@@ -942,7 +1083,6 @@ const build = <O extends Ownership>(
       return ended(endedFrom(state), latestFirst(running), exitOfThrow(error), { ...nothing, event: planning })
     }
     if (planned.microsteps.length === 0) {
-      if (bare && running === state.running) return state
       return new Step(
         running === state.running ? state : state.withRunning(running),
         planned.event,
@@ -956,9 +1096,6 @@ const build = <O extends Ownership>(
     const commanded = planned.commands.length === 0 ? undefined : commandsOf(planned.commands, running)
     const commands = commanded === undefined ? empty : commanded.commands
     if (invoking.size === 0) {
-      if (bare && !planned.done && commands.length === 0 && planned.emittedEvents.length === 0) {
-        return new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined)
-      }
       return planned.done
         ? ended(
           reached(state.planning, planned.next, undefined, undefined, state.runs),
@@ -986,7 +1123,7 @@ const build = <O extends Ownership>(
     const next = reached(state.planning, planned.next, undefined, undefined, state.runs)
     const { kept, stop } = InvocationChanges.partition(commanded === undefined ? running : commanded.running, changes)
     if (planned.done) {
-      return ended(next, [...stop, ...latestFirst(kept)], Exit.succeed(planned.output), published)
+      return ended(next, stop, Exit.succeed(planned.output), published, latestFirst(kept))
     }
     return enter(next, InvocationChanges.entries(changes), kept, stop, published)
   }
@@ -1005,7 +1142,7 @@ const build = <O extends Ownership>(
 
   /** The state a step starts in, from a configuration that the reference planner built. */
   const initial = (
-    planning: Planning,
+    planning: PlanningBase,
     configuration: Configuration.ActiveConfiguration,
     snapshot: Machine.Snapshot<any>
   ): Reached => reached(planning, plan.fromConfiguration(configuration), configuration, snapshot, 0)
@@ -1047,7 +1184,7 @@ const build = <O extends Ownership>(
   }
 
   const startUnretained = (
-    planning: Planning,
+    planning: PlanningBase,
     initialOf: NonNullable<ExecutionPlan.CompiledExecutionPlan["initial"]>,
     input: ReadonlyArray<unknown>
   ): Exit.Exit<Step<O>, unknown> => {
@@ -1063,7 +1200,7 @@ const build = <O extends Ownership>(
       microsteps: empty,
       emitted: empty,
       commands: empty,
-      paths: new InitialPaths(machine, () => planned.initialEntryPaths)
+      paths: new InitialPaths(machine, planned.initialEntryPaths)
     }
     const next = reached(planning, planned.configuration, configuration, planned.state, 0)
     if (planned.done) {
@@ -1072,7 +1209,7 @@ const build = <O extends Ownership>(
     return Exit.succeed(
       enter(
         next,
-        invoking.size === 0 ? empty : InvocationResolution.initialEntries(machine, configuration),
+        invoking.size === 0 ? empty : [[planned.initialEntryPaths, Planner.InitialEvent]],
         empty,
         empty,
         published
@@ -1089,7 +1226,7 @@ const build = <O extends Ownership>(
     if (state.exit !== undefined) return Exit.fail(new StoppedError())
     let decoded: Machine.EventOf<any>
     try {
-      decoded = Protocol.decodeEventSync(machine, event)
+      decoded = decodeEvent(event)
     } catch (error) {
       // Only an event that its schema refuses is rejected. Any other throw is
       // a defect of the machine, as it is when the planner decodes the event.
@@ -1103,8 +1240,91 @@ const build = <O extends Ownership>(
   const sendDecoded = (state: State<O>, event: Machine.EventOf<any>, retain = true): Step<O> =>
     state.exit === undefined ? advance(state, state.running, event, retain) : unchanged(state)
 
-  const move = (state: State<O>, event: Machine.EventOf<any>): State<O> | Step<O> =>
-    state.exit === undefined ? advance(state, state.running, event, false, true) : unchanged(state)
+  const moveChildlessOwned = (
+    state: State<O>,
+    event: Machine.EventOf<any>
+  ): Machine.Snapshot<any> | Step<O> | undefined => {
+    state.assertNotHandedOver()
+    if (state.exit !== undefined) return undefined
+    let planned: ExecutionPlan.ExecutionMacrostep
+    try {
+      planned = plan.planDecoded(state.execution, event, "Owned", false, state.planning)
+    } catch (error) {
+      state.handOverNeverReuse()
+      return ended(endedFrom(state), empty, exitOfThrow(error), { ...nothing, event })
+    }
+    if (planned.microsteps.length === 0) return undefined
+    if (!planned.done && planned.commands.length === 0 && planned.emittedEvents.length === 0) {
+      const snapshot = plan.snapshot(planned.next)
+      state.replaceExecution(planned.next, snapshot)
+      return snapshot
+    }
+    state.handOverNeverReuse()
+    const commands = planned.commands.length === 0 ? empty : commandsOf(planned.commands, empty).commands
+    return planned.done
+      ? ended(
+        reached(state.planning, planned.next, undefined, undefined, state.runs),
+        empty,
+        Exit.succeed(planned.output),
+        { event: planned.event, microsteps: planned.microsteps, emitted: planned.emittedEvents, commands }
+      )
+      : new Step(
+        new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined),
+        planned.event,
+        planned.microsteps,
+        planned.emittedEvents,
+        commands,
+        empty,
+        empty
+      )
+  }
+
+  const move = (
+    state: State<O>,
+    event: Machine.EventOf<any>
+  ): Machine.Snapshot<any> | Step<O> | undefined => {
+    if (state.exit !== undefined) return undefined
+    if (invoking.size > 0) {
+      const step = advance(state, state.running, event, false)
+      return step.state === state && !step.planned && step.exit === undefined ? undefined : step
+    }
+    let planned: ExecutionPlan.ExecutionMacrostep
+    try {
+      planned = plan.planDecoded(state.execution, event, ownership, false, state.planning)
+    } catch (error) {
+      return ended(endedFrom(state), empty, exitOfThrow(error), { ...nothing, event })
+    }
+    if (planned.microsteps.length === 0) return undefined
+    if (!planned.done && planned.commands.length === 0 && planned.emittedEvents.length === 0) {
+      const snapshot = plan.snapshot(planned.next)
+      return new Step(
+        new State<O>(state.planning, planned.next, undefined, snapshot, empty, state.runs, undefined),
+        planned.event,
+        planned.microsteps,
+        empty,
+        empty,
+        empty,
+        empty
+      )
+    }
+    const commands = planned.commands.length === 0 ? empty : commandsOf(planned.commands, empty).commands
+    return planned.done
+      ? ended(
+        reached(state.planning, planned.next, undefined, undefined, state.runs),
+        empty,
+        Exit.succeed(planned.output),
+        { event: planned.event, microsteps: planned.microsteps, emitted: planned.emittedEvents, commands }
+      )
+      : new Step(
+        new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined),
+        planned.event,
+        planned.microsteps,
+        planned.emittedEvents,
+        commands,
+        empty,
+        empty
+      )
+  }
 
   const settle = (state: State<O>, work: Work, exit: Exit.Exit<unknown, unknown>, retain = true): Step<O> => {
     const settled = current(state, work)
@@ -1180,6 +1400,10 @@ const build = <O extends Ownership>(
       settle,
       element,
       report,
+      observesSnapshots,
+      settleEvent,
+      elementEvent,
+      snapshotEvent,
       stop,
       resume
     }
@@ -1190,7 +1414,7 @@ const build = <O extends Ownership>(
     plan,
     start,
     fromSnapshot,
-    rest: (state) => state.handOverNeverReuse().resting(),
+    rest: (state) => state.restInPlace(),
     send: (state, event) => {
       const exit = send(state.handOverNeverReuse(), event)
       if (Exit.isFailure(exit) || exit.value.state === state) state.giveBackUnchanged()
@@ -1198,17 +1422,23 @@ const build = <O extends Ownership>(
     },
     sendDecoded: (state, event, retain) =>
       givenBackIfUnchanged(state, sendDecoded(state.handOverNeverReuse(), event, retain)),
-    move: (state, event) => {
-      const moved = move(state.handOverNeverReuse(), event)
-      if (moved === state || (moved instanceof Step && moved.state === state)) state.giveBackUnchanged()
-      return moved
-    },
+    move: invoking.size === 0
+      ? moveChildlessOwned
+      : (state, event) => {
+        const moved = move(state.handOverNeverReuse(), event)
+        if (!(moved instanceof Step) || moved.state === state) state.giveBackUnchanged()
+        return moved
+      },
     settle: (state, work, exit, retain) =>
       givenBackIfUnchanged(state, settle(state.handOverNeverReuse(), work, exit, retain)),
     element: (state, work, value, retain) =>
       givenBackIfUnchanged(state, element(state.handOverNeverReuse(), work, value, retain)),
     report: (state, work, snapshot, retain) =>
       givenBackIfUnchanged(state, report(state.handOverNeverReuse(), work, snapshot, retain)),
+    observesSnapshots,
+    settleEvent,
+    elementEvent,
+    snapshotEvent,
     stop: (state) => givenBackIfUnchanged(state, stop(state.handOverNeverReuse())),
     resume
   }
@@ -1222,32 +1452,28 @@ const givenBackIfUnchanged = <O extends Ownership>(state: State<O>, step: Step<O
   return step
 }
 
-type PlannerKind = "Compiled" | "Reference"
-
-const kernels = {
-  Persistent: { Compiled: new WeakMap(), Reference: new WeakMap() },
-  Owned: { Compiled: new WeakMap(), Reference: new WeakMap() }
-} satisfies Record<Ownership, Record<PlannerKind, WeakMap<Machine.Any, Kernel<any>>>>
+const kernels: Record<Ownership, WeakMap<ExecutionPlan.CompiledExecutionPlan, Kernel<any>>> = {
+  Persistent: new WeakMap(),
+  Owned: new WeakMap()
+}
 
 /**
  * The step functions of `machine` that take states of `ownership` and plan
- * with `planner`: the execution plan of the machine, which `compileExecutionPlan`
- * selects, or always the reference planner. They are built once per machine.
+ * with `plan`. Cached per `(ownership, plan)`, since execution plans are
+ * cached per machine.
  *
  * @internal
  */
-export const kernel = <O extends Ownership>(machine: Machine.Any, ownership: O, planner: PlannerKind): Kernel<O> => {
-  const cache = kernels[ownership][planner] as WeakMap<Machine.Any, Kernel<O>>
-  let built = cache.get(machine)
+export const kernel = <O extends Ownership>(
+  machine: Machine.Any,
+  ownership: O,
+  plan: ExecutionPlan.CompiledExecutionPlan
+): Kernel<O> => {
+  const cache = kernels[ownership] as WeakMap<ExecutionPlan.CompiledExecutionPlan, Kernel<O>>
+  let built = cache.get(plan)
   if (built === undefined) {
-    built = build(
-      machine,
-      ownership,
-      planner === "Compiled"
-        ? ExecutionPlan.compileExecutionPlan(machine)
-        : ExecutionPlan.selectExecutionPlanForTesting(machine, "generic").plan
-    )
-    cache.set(machine, built)
+    built = build(machine, ownership, plan)
+    cache.set(plan, built)
   }
   return built
 }
@@ -1279,7 +1505,7 @@ const bind = <O extends Ownership>(machine: Machine.Any, kernel: Kernel<O>, opti
  * @internal
  */
 export const make = (machine: Machine.Any, options: Options): MachineStep<"Persistent"> =>
-  bind(machine, kernel(machine, "Persistent", "Compiled"), options)
+  bind(machine, kernel(machine, "Persistent", ExecutionPlan.compileExecutionPlan(machine)), options)
 
 /**
  * Step functions that take each state over and may update it in place, for a
@@ -1290,12 +1516,10 @@ export const make = (machine: Machine.Any, options: Options): MachineStep<"Persi
  * @internal
  */
 export const makeOwned = (machine: Machine.Any, options: Options): OwnedMachineStep =>
-  bind(machine, kernel(machine, "Owned", "Compiled"), options)
+  bind(machine, kernel(machine, "Owned", ExecutionPlan.compileExecutionPlan(machine)), options)
 
 /**
- * Step functions of either ownership that plan with the planner of `planner`:
- * the execution plan of the machine, as `make` and `makeOwned` use, or always
- * the reference planner.
+ * Step functions of either ownership that plan with `plan`.
  *
  * @internal
  */
@@ -1303,5 +1527,5 @@ export const makeForTesting = <O extends Ownership>(
   machine: Machine.Any,
   options: Options,
   ownership: O,
-  planner: PlannerKind
-): MachineStep<O> => bind(machine, kernel(machine, ownership, planner), options)
+  plan: ExecutionPlan.CompiledExecutionPlan
+): MachineStep<O> => bind(machine, kernel(machine, ownership, plan), options)

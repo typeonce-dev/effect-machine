@@ -2,12 +2,12 @@
  * Runs a machine on its owned step, as a compiled process of the local runtime.
  *
  * The step decides everything a machine does: its next state, its commands and
- * emissions, the work it starts and stops, and what the result of that work
- * means. This module only carries a step out, in the order of the step: the
- * commands, the work of exited states, the new state, the emitted events, then
- * the work of entered states. Work runs as an owned process of the machine, so
- * it starts in the turn of the event that entered its state, and its result
- * reaches the step through the mailbox of the machine, in a later turn.
+ * emissions, the work it starts and stops (before and after commit), and what
+ * the result of that work means. This module only carries a step out, in the
+ * order of the step: `commands`, `stop`, the new state, `emitted`, then `start`
+ * and `stopAfter`. Work runs as an owned process of the machine, so it starts
+ * in the turn of the event that entered its state, and its result reaches the
+ * step through the mailbox of the machine, in a later turn.
  *
  * @since 0.48.0
  */
@@ -21,9 +21,8 @@ import type { Inspection } from "../../LocalMachine.js"
 import type { ChildMachine, Machine } from "../../Machine.js"
 import * as ChildRegistry from "./childRegistry.js"
 import * as CommandRuntime from "./commandRuntime.js"
-import { ChildAlreadyExistsError, failPlanning } from "./errors.js"
-import type * as InvocationEvent from "./invocationEvent.js"
-import * as InvocationOutcome from "./invocationOutcome.js"
+import { ChildAlreadyExistsError, failPlanning, toStartupFailure } from "./errors.js"
+import type * as ExecutionPlan from "./executionPlan.js"
 import type * as InvocationResolution from "./invocationResolution.js"
 import * as Runtime from "./runtimeProtocol.js"
 import * as Step from "./step.js"
@@ -48,13 +47,28 @@ export type Entry =
  * of the runtime provides them. The children of the machine are the children
  * its process owns.
  */
-class Host extends Step.Planning implements Step.Children {
+class Host extends Step.PlanningBase implements Step.Children {
+  readonly self: Scope["self"]
   state!: Step.State<"Owned">
-  pending: OwnedStep | undefined
-  liveRuntime: CommandRuntime.LiveRuntime | undefined
+  pending: OwnedStep | undefined = undefined
+  liveRuntime: CommandRuntime.LiveRuntime | undefined = undefined
 
   constructor(machine: Machine.Any, kernel: Kernel, private readonly scope: Scope) {
-    super(machine, kernel.plan, scope.self, scope.parent, undefined, true)
+    super(machine, kernel.plan)
+    this.self = scope.self
+  }
+
+  get parent() {
+    return this.scope.parent
+  }
+  get children(): Step.Children {
+    return this
+  }
+  get ambient(): boolean {
+    return true
+  }
+  get services(): never {
+    throw new Error("Local host runs work inside ambient machine services")
   }
 
   spawn(child: ChildMachine.Any, options: { readonly input: unknown } | undefined) {
@@ -142,15 +156,10 @@ const valueOf = <A>(exit: Exit.Exit<A>): A => {
   throw Cause.squash(exit.cause)
 }
 
-// The planner reads currency from a generation. The registry of the process
-// decides currency for the work it hosts, so each decision gets a current one.
-const current = (): InvocationEvent.Generation => ({ current: true })
-
 /** The exit of work as its step settles it. */
-const exitOf = (outcome: InvocationOutcome.Outcome): Exit.Exit<unknown, unknown> =>
-  outcome._tag === "Done"
-    ? Exit.succeed(outcome.output)
-    : Exit.failCause((outcome as { cause: Cause.Cause<unknown> }).cause)
+const exitOf = (
+  outcome: Exclude<Runtime.RuntimeOutcome<any, any, any>, { readonly _tag: "Stopped" }>
+): Exit.Exit<unknown, unknown> => outcome._tag === "Done" ? Exit.succeed(outcome.output) : Exit.failCause(outcome.cause)
 
 const traced = (scope: Scope, invocation: ProgramInvocation, logic: AnyProcessLogic): AnyProcessLogic => ({
   ...logic,
@@ -174,7 +183,12 @@ const traced = (scope: Scope, invocation: ProgramInvocation, logic: AnyProcessLo
 })
 
 /** The process that runs a program, built when its process starts. */
-const programLogic = (scope: Scope, work: Step.Work, invocation: ProgramInvocation): AnyProcessLogic => {
+const programLogic = (
+  scope: Scope,
+  kernel: Kernel,
+  work: Step.Work,
+  invocation: ProgramInvocation
+): AnyProcessLogic => {
   switch (work._tag) {
     case "Effect": {
       const effect = valueOf(work.effect())
@@ -203,13 +217,7 @@ const programLogic = (scope: Scope, work: Step.Work, invocation: ProgramInvocati
                   "Element",
                   work,
                   element,
-                  inspected
-                    ? (InvocationOutcome.decideElement(
-                      invocation as InvocationResolution.StreamInvocation,
-                      current(),
-                      element
-                    ) as InvocationOutcome.Deliver).event
-                    : undefined
+                  inspected ? kernel.elementEvent(work, element) : undefined
                 )
               ).pipe(
                 Effect.asVoid,
@@ -239,76 +247,85 @@ const report = (
     )).pipe(Effect.catchTag("StoppedError", () => Effect.void))
 
 /** Starts one piece of work that a step listed, as an owned process of the machine. */
-const startWork = (context: Context, work: Step.Work): Effect.Effect<void, any, any> => {
+const startWork = (context: Context, kernel: Kernel, work: Step.Work): Effect.Effect<void, any, any> => {
   const scope = context.scope
   const invocation = work[Step.WorkTypeId]
   const program = isProgram(invocation)
+  const id = childId(invocation)
   // Keep caller-chosen ids out of the namespace reserved for runtime-owned
   // invocation ids; runtime-owned ids skip this check.
-  if (!program && ChildRegistry.isReservedChildId(childId(invocation))) {
+  if (!program && ChildRegistry.isReservedChildId(id)) {
     return Effect.fail(new ChildAlreadyExistsError({ id: invocation.id }))
   }
-  return Effect.suspend(() =>
-    context.ownedChildren.spawn(
-      program
-        ? () => programLogic(scope, work, invocation)
-        : work._tag === "Logic"
-        ? () => valueOf(work.logic()) as AnyProcessLogic
-        // The runtime builds the child's logic from this description, so a
-        // running parent retains no closure for it.
-        : invocation as Extract<InvocationResolution.ResolvedInvocation, { readonly _tag: "Child" }>,
-      {
-        key: makeKey(work.path, work.id),
-        path: work.path,
-        id: childId(invocation),
-        duplicateId: work.id,
-        ...(program ? { programKind: invocation._tag } : undefined),
-        sendParent: (isCurrent, event) => isCurrent() ? scope.self.send(event) : Effect.void,
-        // The work starts while the event that entered its state is processed,
-        // and its outcome is handled in a later turn, even when the work
-        // completes without suspending. The entered state is therefore always
-        // observed before the outcome leaves it, and the outcome of a state that
-        // was exited in between is discarded.
-        onOutcome: (isCurrent, outcome, invocationSessionId) =>
-          Effect.andThen(
-            Effect.yieldNow,
-            Effect.suspend(() => {
-              if (!isCurrent()) return Effect.void
-              // The step decides what the outcome means. A failure fails the
-              // machine at once, as the step would when it settles the work.
-              const decision = InvocationOutcome.decide(invocation, current(), outcome)
-              switch (decision._tag) {
-                case "Deliver":
-                  return report(
-                    scope,
-                    new Runtime.WorkMessage("Settle", work, exitOf(outcome), decision.event),
-                    program ? invocationSessionId : undefined
-                  )
-                case "Fail":
-                  return scope.failCause(decision.cause)
-                case "Ignore":
-                  return Effect.void
-              }
-            })
-          ),
-        ...(invocation.channels.snapshot
-          ? {
-            onSnapshot: (isCurrent: () => boolean, snapshot: { readonly state: unknown }) => {
-              if (!isCurrent()) return Effect.void
-              const decision = InvocationOutcome.decideSnapshot(invocation, current(), snapshot)
-              return decision._tag === "Ignore"
-                ? Effect.void
-                : report(scope, new Runtime.WorkMessage("Report", work, snapshot.state, decision.event), undefined)
-            }
+  return context.ownedChildren.spawn(
+    program
+      ? () => programLogic(scope, kernel, work, invocation)
+      : work._tag === "Logic"
+      ? () => valueOf(work.logic()) as AnyProcessLogic
+      // The runtime builds the child's logic from this description, so a
+      // running parent retains no closure for it.
+      : invocation as Extract<InvocationResolution.ResolvedInvocation, { readonly _tag: "Child" }>,
+    {
+      key: makeKey(work.path, work.id),
+      path: work.path,
+      id,
+      duplicateId: work.id,
+      ...(program ? { programKind: invocation._tag } : undefined),
+      // The work starts while the event that entered its state is processed,
+      // and its outcome is handled in a later turn, even when the work
+      // completes without suspending. The entered state is therefore always
+      // observed before the outcome leaves it, and the outcome of a state that
+      // was exited in between is discarded. The step decides what the exit
+      // means when the mailbox delivers it.
+      onOutcome: (isCurrent, outcome, invocationSessionId) =>
+        Effect.andThen(
+          Effect.yieldNow,
+          Effect.suspend(() => {
+            if (!isCurrent() || outcome._tag === "Stopped") return Effect.void
+            const exit = exitOf(outcome)
+            return report(
+              scope,
+              new Runtime.WorkMessage(
+                "Settle",
+                work,
+                exit,
+                isInspected(scope) ? kernel.settleEvent(work, exit) : undefined
+              ),
+              program ? invocationSessionId : undefined
+            )
+          })
+        ),
+      ...(kernel.observesSnapshots(work)
+        ? {
+          onSnapshot: (isCurrent: () => boolean, snapshot: { readonly state: unknown }) => {
+            if (!isCurrent()) return Effect.void
+            return report(
+              scope,
+              new Runtime.WorkMessage(
+                "Report",
+                work,
+                snapshot.state,
+                isInspected(scope) ? kernel.snapshotEvent(work, snapshot.state) : undefined
+              ),
+              undefined
+            )
           }
-          : undefined)
-      }
-    )
+        }
+        : undefined)
+    }
   )
 }
 
-const startAll = (context: Context, work: ReadonlyArray<Step.Work>): Effect.Effect<void, any, any> | undefined =>
-  work.length === 0 ? undefined : runSequentialDiscard(work.map((one) => startWork(context, one)))
+const startAll = (
+  context: Context,
+  kernel: Kernel,
+  work: ReadonlyArray<Step.Work>
+): Effect.Effect<void, any, any> | undefined =>
+  work.length === 0
+    ? undefined
+    : work.length === 1
+    ? startWork(context, kernel, work[0]!)
+    : Effect.all(work.map((one) => startWork(context, kernel, one)), { discard: true })
 
 /** The plan of a step, as an acknowledged delivery reports it. */
 const planOf = (step: OwnedStep): unknown => {
@@ -362,7 +379,7 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
   /** Starts the work of the first step of the process, then drains. */
   const startPending = (context: Context, host: Host, step: OwnedStep): Drain => {
     host.pending = undefined
-    const starting = startAll(context, step.start)
+    const starting = startAll(context, kernel, step.start)
     return starting === undefined ? loop(context) : starting.pipe(Effect.andThen(loop(context)))
   }
 
@@ -378,17 +395,10 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
     const scope = context.scope
     const exit = step.exit
     const done = exit !== undefined
-    // A machine that ends stops the work of the states it exited before its
-    // new state, and then the rest of its work, after its emitted events.
-    // Work that ended in a state the step exits is awaited with the rest, so
-    // its process has stopped before the state is entered again.
-    let stopBefore: ReadonlyArray<Step.Work> = settled === undefined ? step.stop : [settled, ...step.stop]
-    let stopAfter: ReadonlyArray<Step.Work> = []
-    if (done && step.stop.length > 0) {
-      const exited = new Set(step.exited)
-      stopBefore = stopBefore.filter((work) => exited.has(work.path))
-      stopAfter = step.stop.filter((work) => !exited.has(work.path))
-    }
+    // Work that ended in a state the step exits is awaited with `step.stop`, so
+    // its process has stopped before the state is entered again. Remaining work
+    // of non-exited states on a final step is in `step.stopAfter`.
+    const stopBefore: ReadonlyArray<Step.Work> = settled === undefined ? step.stop : [settled, ...step.stop]
     const beforeCommit: Array<Effect.Effect<void, any, any>> = []
     if (step.commands.length > 0) beforeCommit.push(runCommands(step.commands, scope))
     const stopping = stopWork(context, stopBefore)
@@ -402,12 +412,13 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
         )
       )
     }
-    if (done) {
-      const stopped = stopWork(context, stopAfter)
-      if (stopped !== undefined) afterCommit.push(stopped)
-    } else {
-      const starting = startAll(context, step.start)
+    if (step.start.length > 0) {
+      const starting = startAll(context, kernel, step.start)
       if (starting !== undefined) afterCommit.push(starting)
+    }
+    if (step.stopAfter.length > 0) {
+      const stopped = stopWork(context, step.stopAfter)
+      if (stopped !== undefined) afterCommit.push(stopped)
     }
     const planned = step.planned
     const after = planned ? step.snapshot : before
@@ -436,17 +447,18 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
   // mailbox is empty.
   const drainSync = (context: Context, first?: Runtime.ProcessMessage<unknown>): Drain | undefined => {
     const host = hostOf(context)
-    if (host.pending !== undefined) {
+    if (!childless && host.pending !== undefined) {
       if (first !== undefined) context.beginMessage(first)
       return startPending(context, host, host.pending)
     }
     let delivered = first
     while (true) {
       let message: Runtime.ProcessMessage<unknown>
+      let acknowledged: boolean
       if (delivered !== undefined) {
         message = delivered
         delivered = undefined
-        context.beginMessage(message)
+        acknowledged = context.beginMessage(message)
       } else {
         const pending = context.pollMessage()
         if (Option.isNone(pending)) {
@@ -456,12 +468,11 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
           return undefined
         }
         message = pending.value
+        acknowledged = Runtime.isAcknowledgedMessage(message)
       }
-      const acknowledged = Runtime.isAcknowledgedMessage(message)
       const event: unknown = acknowledged ? (message as Runtime.AcknowledgedMessage<unknown>).event : message
       if (event instanceof Runtime.RefusedEvent) return failPlanning(event.error)
-      const before = context.state()
-      const work = event instanceof Runtime.WorkMessage ? event : undefined
+      const work = !childless && event instanceof Runtime.WorkMessage ? event : undefined
       let step: OwnedStep
       if (work !== undefined) {
         step = takeWork(host.state, work, acknowledged)
@@ -469,27 +480,27 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
         // Only an acknowledged delivery reads the microsteps of its step.
         step = kernel.sendDecoded(host.state, event as Machine.EventOf<any>, true)
       } else {
-        // An event that only moves the machine is committed without a step.
+        // An event that only moves the machine is committed without a step or new state wrapper.
         const moved = kernel.move(host.state, event as Machine.EventOf<any>)
+        if (moved === undefined) continue
         if (moved instanceof Step.Step) {
           step = moved
         } else {
-          if (moved === host.state) continue
-          host.state = moved
-          const notification = context.commit(moved.snapshot)
+          const notification = context.commit(moved)
           if (notification !== undefined) {
             return context.runAfterChanges(notification.pipe(Effect.andThen(loop(context))))
           }
           continue
         }
       }
+      const before = acknowledged || !step.planned ? context.state() : undefined
       const state = step.state
       host.state = state
       const exit = state.exit
       if (exit === undefined && step.commands.length === 0 && step.emitted.length === 0) {
         if (!step.planned) {
           if (step.stop.length === 0 && step.start.length === 0) {
-            if (acknowledged) context.completeMessage({ before, plan: planOf(step), after: before })
+            if (acknowledged) context.completeMessage({ before: before!, plan: planOf(step), after: before! })
             continue
           }
         } else if (step.stop.length === 0 && step.start.length === 0 && !exitsWork(step, work)) {
@@ -497,17 +508,17 @@ const makeDrain = (machine: Machine.Any, kernel: Kernel, childless: boolean) => 
           const notification = context.commit(next)
           if (notification !== undefined) {
             return context.runAfterChanges(notification.pipe(Effect.andThen(Effect.suspend(() => {
-              if (acknowledged) context.completeMessage({ before, plan: planOf(step), after: next })
+              if (acknowledged) context.completeMessage({ before: before!, plan: planOf(step), after: next })
               return loop(context)
             }))))
           }
-          if (acknowledged) context.completeMessage({ before, plan: planOf(step), after: next })
+          if (acknowledged) context.completeMessage({ before: before!, plan: planOf(step), after: next })
           continue
         }
       }
       if (exit !== undefined && Exit.isFailure(exit)) return Effect.failCause(exit.cause)
       const settled = exitsWork(step, work) ? work!.work as Step.Work : undefined
-      return continueEffectful(context, host, step, acknowledged, before, settled)
+      return continueEffectful(context, host, step, acknowledged, before ?? context.state(), settled)
     }
   }
 
@@ -544,18 +555,18 @@ const initialOf = (
 }
 
 /**
- * The execution of a machine on its owned step, which plans with `planner`.
+ * The execution of a machine on its owned step, which plans with `plan`.
  *
  * @internal
  */
 export const makeExecution = (
   machine: Machine.Any,
   entry: Entry,
-  planner: "Compiled" | "Reference",
+  plan: ExecutionPlan.CompiledExecutionPlan,
   childless: boolean,
   decodeEvent: Runtime.EventDecoder
 ): Runtime.CompiledProcessExecution<Machine.Snapshot<any>, unknown, any, any, any, any> => {
-  const kernel = Step.kernel(machine, "Owned", planner)
+  const kernel = Step.kernel(machine, "Owned", plan)
   const drain = makeDrain(machine, kernel, childless)
 
   const first = (scope: Scope): Exit.Exit<OwnedStep, unknown> =>
@@ -576,6 +587,17 @@ export const makeExecution = (
   // when it starts, so it starts without an Effect.
   const initialSync = entry._tag === "Initial" && kernel.plan.initial !== undefined
     ? (scope: Scope): Runtime.CompiledProcessInitial<Machine.Snapshot<any>, unknown> => {
+      if (childless && !isInspected(scope)) {
+        let planned: ReturnType<NonNullable<typeof kernel.plan.initial>>
+        try {
+          planned = kernel.plan.initial!(entry.args, scope)
+        } catch (error) {
+          throw toStartupFailure(error)
+        }
+        return planned.done
+          ? { state: planned.state, done: true, output: planned.output }
+          : { state: planned.state, done: false, output: undefined }
+      }
       const started = first(scope)
       if (Exit.isFailure(started)) throw Cause.squash(started.cause)
       const step = started.value
