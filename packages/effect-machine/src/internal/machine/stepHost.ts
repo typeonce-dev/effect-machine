@@ -101,9 +101,9 @@ const runCommands = (commands: ReadonlyArray<Step.Command>, scope: Scope): Effec
   Effect.forEach(commands, (command) => {
     switch (command._tag) {
       case "Send":
-        return scope.deliverTo(command.target, command.event)
+        return Runtime.deliverFromScope(scope, command.target, command.event)
       case "SendToChild":
-        return scope.deliverTo(command.child, command.event)
+        return Runtime.deliverFromScope(scope, command.child, command.event)
       case "StopChild":
         return scope.stopChild(command.child)
     }

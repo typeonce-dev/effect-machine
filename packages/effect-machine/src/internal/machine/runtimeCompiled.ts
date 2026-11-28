@@ -17,6 +17,7 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import type * as Take from "effect/Take"
 import type { Inspection } from "../../LocalMachine.js"
+import type { MachineTarget } from "../../Machine.js"
 import { type ChildSelector } from "./childRegistry.js"
 import { MachineSchemaDecodeError, StoppedError } from "./errors.js"
 import * as InspectionRuntime from "./inspectionRuntime.js"
@@ -37,6 +38,7 @@ import {
   decodeSent,
   type Deliverable,
   deliverEvent,
+  deliverFromProcess,
   deliverMachineTarget,
   type EmissionRuntime,
   EmissionsClosed,
@@ -128,6 +130,12 @@ class CompiledAddress implements ProcessEndpoint<unknown>, Deliverable {
     causedBy: Inspection.Causation | undefined
   ): Effect.Effect<void, StoppedError> {
     return this.process.deliver(event, source, causedBy)
+  }
+  [deliverFromProcess](
+    target: MachineTarget<unknown> | ChildSelector,
+    event: unknown
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+    return this.process.deliverTo(target, event)
   }
 }
 
@@ -346,17 +354,6 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
             this.inspectionSubject,
             this.causation()
           ),
-      deliverTo: (target, event) =>
-        isMachineTarget(target)
-          ? this.inspector === undefined
-            ? deliverMachineTarget(target, event, undefined, undefined)
-            : deliverMachineTarget(target, event, this.inspectionSubject, this.causation())
-          : this.childRuntime.deliverTo(
-            target,
-            event,
-            this.inspectionSubject,
-            this.causation()
-          ),
       stopChild: this.childRuntime.stop,
       failCause: (cause: Cause.Cause<unknown>) => this.failCause(cause),
       inspectInitial: this.inspector === undefined
@@ -419,17 +416,6 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
               : sendMachineTarget(target, event, self.inspectionSubject, self.causation())
             : self.childRuntime.sendTo(
               target as ChildSelector,
-              event,
-              self.inspectionSubject,
-              self.causation()
-            ),
-        deliverTo: (target, event) =>
-          isMachineTarget(target)
-            ? self.inspector === undefined
-              ? deliverMachineTarget(target, event, undefined, undefined)
-              : deliverMachineTarget(target, event, self.inspectionSubject, self.causation())
-            : self.childRuntime.deliverTo(
-              target,
               event,
               self.inspectionSubject,
               self.causation()
@@ -613,6 +599,23 @@ abstract class LocalProcess implements MachineRef<any, any, any, any> {
         ? Effect.fail(decoded.error)
         : this.offerEvent(decoded.event, source, causedBy, undefined, event)
     })
+  }
+
+  /** Delivers a transition command from this process to a target or child. */
+  deliverTo(
+    target: MachineTarget<unknown> | ChildSelector,
+    event: unknown
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
+    return isMachineTarget(target)
+      ? this.inspector === undefined
+        ? deliverMachineTarget(target, event, undefined, undefined)
+        : deliverMachineTarget(target, event, this.inspectionSubject, this.causation())
+      : this.childRuntime.deliverTo(
+        target,
+        event,
+        this.inspectionSubject,
+        this.causation()
+      )
   }
 
   /** A transition-command or internal-work delivery. */

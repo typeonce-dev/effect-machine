@@ -786,6 +786,30 @@ class WorkOf {
 const unchanged = <O extends Ownership>(state: State<O>): Step<O> =>
   new Step(state, undefined, empty, empty, empty, empty, empty)
 
+/** Builds the step of a childless machine for a planned macrostep. */
+const childlessStep = <O extends Ownership>(
+  state: State<O>,
+  planned: ExecutionPlan.ExecutionMacrostep,
+  commands: ReadonlyArray<Command>
+): Step<O> =>
+  new Step(
+    new State<O>(
+      state.planning,
+      planned.next,
+      undefined,
+      undefined,
+      empty,
+      state.runs,
+      planned.done ? Exit.succeed(planned.output) : undefined
+    ),
+    planned.event,
+    planned.microsteps,
+    planned.emittedEvents,
+    commands,
+    empty,
+    empty
+  )
+
 /** A planning throw: typed for the planner's own errors, a defect otherwise. */
 const exitOfThrow = (error: unknown): Exit.Exit<never, unknown> =>
   isPlanningError(error) ? Exit.fail(error) : Exit.die(error)
@@ -1079,29 +1103,6 @@ const build = <O extends Ownership>(
       published.paths
     )
   }
-
-  /** Builds the step of a childless machine for a planned macrostep. */
-  const childlessStep = (
-    state: State<O>,
-    planned: ExecutionPlan.ExecutionMacrostep,
-    commands: ReadonlyArray<Command>
-  ): Step<O> =>
-    planned.done
-      ? ended(
-        reached(state.planning, planned.next, undefined, undefined, state.runs),
-        empty,
-        Exit.succeed(planned.output),
-        { event: planned.event, microsteps: planned.microsteps, emitted: planned.emittedEvents, commands }
-      )
-      : new Step(
-        new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined),
-        planned.event,
-        planned.microsteps,
-        planned.emittedEvents,
-        commands,
-        empty,
-        empty
-      )
 
   /**
    * Plans one event on a state that runs `running`: a public event that `send`

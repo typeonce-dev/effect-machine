@@ -74,6 +74,9 @@ export const isSnapshotObservable = (value: unknown): value is SnapshotObservabl
 export const deliverEvent: unique symbol = Symbol.for("effect/Machine/deliverEvent")
 
 /** @internal */
+export const deliverFromProcess: unique symbol = Symbol.for("effect/Machine/deliverFromProcess")
+
+/** @internal */
 export interface Deliverable {
   readonly [deliverEvent]: (
     event: unknown,
@@ -294,6 +297,10 @@ export interface ProcessEndpoint<in Event> {
     causedBy: Inspection.Causation | undefined
   ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   readonly [deliverEvent]?: Deliverable[typeof deliverEvent]
+  readonly [deliverFromProcess]?: (
+    target: MachineTarget<unknown> | ChildSelector,
+    event: unknown
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   readonly [acknowledgedSend]?:
     | ((event: Event) => Effect.Effect<AcknowledgedDelivery<unknown>, unknown | StoppedError>)
     | undefined
@@ -359,6 +366,18 @@ const deliverToChild = (
     ? sendMachineTarget(ref, event, source, causedBy) as Effect.Effect<void, StoppedError>
     : ref[deliverEvent](event, source, causedBy)
 
+/** Delivers a transition command from a running local process to a target or child. */
+export const deliverFromScope = (
+  scope: ProcessInitialContext<unknown>,
+  target: MachineTarget<unknown> | ChildSelector,
+  event: unknown
+): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> =>
+  scope.self[deliverFromProcess] !== undefined
+    ? scope.self[deliverFromProcess](target, event)
+    : isMachineTarget(target)
+    ? deliverMachineTarget(target, event, scope.self.inspectionSubject, undefined)
+    : scope.sendTo(target, event)
+
 export interface ProcessInitialContext<Event> {
   readonly self: ProcessEndpoint<Event>
   readonly parent: ProcessEndpoint<unknown> | undefined
@@ -375,11 +394,6 @@ export interface ProcessInitialContext<Event> {
     ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
     (child: ChildSelector, event: unknown): Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   }
-  /** Delivers a transition command to a target or child without caller-side schema rejection. */
-  readonly deliverTo: (
-    target: MachineTarget<unknown> | ChildSelector,
-    event: unknown
-  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   readonly stopChild: (child: ChildSelector) => Effect.Effect<void>
   /** @internal */
   readonly failCause: (cause: Cause.Cause<unknown>) => Effect.Effect<void>
