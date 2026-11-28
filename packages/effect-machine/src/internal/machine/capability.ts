@@ -13,6 +13,7 @@ import type {
   ChildMachine,
   Logic,
   MachineRef,
+  MachineSchemaDecodeError,
   SpawnOptions,
   StoppedError
 } from "../../Machine.js"
@@ -62,12 +63,14 @@ export class MachineRuntime extends Context.Service<MachineRuntime, {
 
   /**
    * Sends an event to an active child of the running machine. A missing child is
-   * ignored.
+   * ignored. When the addressed child is a machine whose event schema refuses
+   * the event, fails with `MachineSchemaDecodeError` and leaves the child
+   * running.
    */
   readonly sendTo: (
     child: ChildMachine.Any | ChildAddress<never>,
     event: unknown
-  ) => Effect.Effect<void, StoppedError>
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
 
   /**
    * Stops an active child of the running machine. A missing child is ignored.
@@ -107,9 +110,13 @@ export class MachineRuntime extends Context.Service<MachineRuntime, {
 export class ChildMachineRuntime extends Context.Service<ChildMachineRuntime, {
   /**
    * Sends an event to the child that runs for a descriptor. A child that does
-   * not run is ignored.
+   * not run is ignored. An event that the child's event schema refuses fails
+   * with `MachineSchemaDecodeError` and leaves the child running.
    */
-  readonly sendTo: (child: ChildMachine.Any, event: unknown) => Effect.Effect<void, StoppedError>
+  readonly sendTo: (
+    child: ChildMachine.Any,
+    event: unknown
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
 
   /** Stops the child that runs for a descriptor. A child that does not run is ignored. */
   readonly stopChild: (child: ChildMachine.Any) => Effect.Effect<void>

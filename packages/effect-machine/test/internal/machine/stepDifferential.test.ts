@@ -510,6 +510,64 @@ describe("Machine.toStep planner and ownership", () => {
         }
       }))
 
+    it("matches startSnapshot against start for active, final, and failing childless machines", () => {
+      const FinalAtStart = Machine.make({
+        root: Machine.state({ states: { Done: { type: "final", output: Schema.Number } } }),
+        events: Machine.events({})
+      }).handle({
+        initial: { target: "Done" },
+        states: { Done: { output: () => 42 } }
+      })
+      const boom = new Error("boom")
+      const FailingStart = Machine.make({
+        root: Machine.state({ states: { Idle: { fields: { count: Schema.Number } } } }),
+        events: Machine.events({})
+      }).handle({
+        initial: {
+          target: "Idle",
+          data: () => {
+            throw boom
+          }
+        },
+        states: { Idle: {} }
+      })
+      for (const machine of [Counter, Regions, FinalAtStart, FailingStart, Worker]) {
+        for (
+          const plan of [ExecutionPlan.compileExecutionPlan(machine), ExecutionPlan.referenceExecutionPlan(machine)]
+        ) {
+          for (const ownership of ["Owned", "Persistent"] as const) {
+            const kernel = Step.kernel(machine, ownership, plan)
+            if (machine === Worker) {
+              assert.strictEqual(kernel.startSnapshot, undefined)
+              continue
+            }
+            if (kernel.startSnapshot === undefined) continue
+            const planning = new Step.Planning(machine, kernel.plan, self, undefined, undefined)
+            const expected = kernel.start(planning, [], true)
+            if (Exit.isFailure(expected)) {
+              let thrown: unknown
+              try {
+                kernel.startSnapshot(planning, [])
+              } catch (error) {
+                thrown = error
+              }
+              assert.instanceOf(thrown, Machine.StartupError)
+              assert.strictEqual(
+                Cause.squash(thrown.cause),
+                Cause.squash((Cause.squash(expected.cause) as Machine.StartupError).cause)
+              )
+            } else {
+              const direct = kernel.startSnapshot(planning, [])
+              assert.deepStrictEqual(direct.state, expected.value.snapshot)
+              const exit = expected.value.exit
+              assert.strictEqual(direct.done, exit !== undefined && Exit.isSuccess(exit))
+              assert.deepStrictEqual(direct.output, exit !== undefined && Exit.isSuccess(exit) ? exit.value : undefined)
+            }
+          }
+        }
+      }
+    })
+
     it("are not the states of the persistent step functions", () => {
       const owned: Step.OwnedMachineStep = counter()
       const persistent: Step.MachineStep = Step.make(Counter, { self })

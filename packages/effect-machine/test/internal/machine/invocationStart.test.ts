@@ -37,8 +37,8 @@ const makeMachine = (steps: Array<string>, duration: (seconds: number) => Durati
   })
 
 describe("local timer invocations", () => {
-  for (const strategy of ["generic", "compiled"] as const) {
-    describe(`${strategy} runtime`, () => {
+  for (const strategy of ["reference", "indexed"] as const) {
+    describe(`${strategy} planner`, () => {
       it.effect("constructs a timer after the state is entered and earlier invocations have started", () =>
         Effect.gen(function*() {
           const steps: Array<string> = []

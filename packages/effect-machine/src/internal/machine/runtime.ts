@@ -1,4 +1,4 @@
-/** Local process startup and execution strategy selection. */
+/** Local process startup, scope ownership, and prepared process lifecycle. */
 
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"

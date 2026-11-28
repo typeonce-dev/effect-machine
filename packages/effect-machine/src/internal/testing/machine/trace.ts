@@ -167,8 +167,11 @@ export const planEntry = <M extends AnyMachine>(
   const step = stepOf(machine)
   const state = stateOf(trace)
   if (state.exit !== undefined) {
-    // A completed machine takes no further step. Planning an entry after it
-    // reports the completion again, as `Machine.plan` does for a final state.
+    // A completed machine takes no further step, and `MachineStep.send` rejects
+    // events after completion with `StoppedError`. `MachineTest` preserves
+    // `Machine.plan`'s idempotent final-state contract (validating schemas with
+    // `RunServices<M>` and returning `{ done: true, output, next: trace.final }`),
+    // so post-completion entries delegate to `Machine.plan`.
     return Effect.map(
       (Machine.plan as any)(
         machine,
@@ -315,6 +318,12 @@ export const run: <M extends AnyMachine>(
   machine: ReadyMachine<M>,
   scenario: Scenario<M>
 ) {
+  // Startup uses `Machine.planInitial` instead of `step.start` because
+  // `InitialTrace` exposes `startingState` (the pre-settling snapshot, which
+  // `MachineStep.Step` does not retain), `Machine.planInitial` supports
+  // effectful schema services (`RunServices<M>`) whereas `step.start` is
+  // synchronous, and `MachineTest.run` reports raw `RunError<M>` rather than
+  // `step.start`'s `StartupError` wrapper.
   const initialEffect = (machine.input === undefined || machine.input === Schema.Void
     ? (Machine.planInitial as any)(machine)
     : (Machine.planInitial as any)(machine, (scenario as { readonly input: InputValue<M> }).input)) as Effect.Effect<

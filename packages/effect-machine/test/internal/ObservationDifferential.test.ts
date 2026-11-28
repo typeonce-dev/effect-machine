@@ -13,7 +13,7 @@ describe("Observation across runtime strategies", () => {
       expected: "indexed-flat",
       label: "structural state reentry"
     }))
-  for (const strategy of ["generic", "compiled"] as const) {
+  for (const strategy of ["reference", "indexed"] as const) {
     it.effect(`${strategy}: preserves waiting and invocation ownership across reentry`, () =>
       Effect.gen(function*() {
         const { spans, tracer } = yield* recordingTracer

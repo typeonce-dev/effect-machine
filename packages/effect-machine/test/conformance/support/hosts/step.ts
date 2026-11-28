@@ -345,10 +345,10 @@ export const stepHost: Host = {
           self: endpoint,
           parent,
           spawn: () => notOffered("children of process logic"),
-          sendTo: ((target: Machine.MachineTarget<unknown> | string, event: unknown) =>
+          sendTo: (target: Machine.MachineTarget<unknown> | string, event: unknown) =>
             typeof target === "string"
               ? notOffered("children of process logic")
-              : target.send(event)) as Machine.Logic.InitialContext<unknown>["sendTo"],
+              : target.send(event),
           stopChild: () => notOffered("children of process logic")
         }
         const setState = (next: unknown) =>

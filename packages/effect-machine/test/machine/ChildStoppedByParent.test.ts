@@ -73,7 +73,7 @@ describe("a child invocation's onDone notifies a parent that stops the child", (
       ["asynchronous", Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))]
     ] as const
   ) {
-    for (const strategy of ["generic", "compiled"] as const) {
+    for (const strategy of ["reference", "indexed"] as const) {
       it.live(`${name} invocation, ${strategy} parent`, () =>
         Effect.gen(function*() {
           const { Child, machine: definition } = makeParent(work)

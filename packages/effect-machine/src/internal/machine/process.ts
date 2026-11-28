@@ -100,67 +100,68 @@ const toChildProcessLogic: internalRuntimeProtocol.MakeChildLogic = (machine, in
 
 const runtime = ProcessRuntime.make(toChildProcessLogic)
 
-// The reference strategy runs a machine on the same driver as every other,
-// with a step that always plans with the reference planner.
+/**
+ * Which execution plan a local machine test runs with, on the one local
+ * process driver: `"reference"` forces the reference planner, and `"indexed"`
+ * uses the default compiled plan (indexed kernel when supported, otherwise
+ * reference).
+ *
+ * @internal
+ */
+export type LocalPlannerStrategy = "reference" | "indexed"
+
 const strategyLogic = (
   machine: Machine.Any,
-  strategy: ProcessRuntime.ProcessRuntimeStrategy,
+  strategy: LocalPlannerStrategy,
   entry: StepHost.Entry
 ): internalRuntimeProtocol.ProcessLogic<any, any, any, any, any, any> =>
-  strategy === "generic"
+  strategy === "reference"
     ? makeProcessLogic(machine, entry, ExecutionPlan.referenceExecutionPlan(machine))
     : entry._tag === "Initial"
     ? toProcessLogic(machine, ...entry.args)
     : toResumedProcessLogic(machine, entry.snapshot)
 
-const runtimeStrategy = (strategy: ProcessRuntime.ProcessRuntimeStrategy): ProcessRuntime.ProcessRuntimeStrategy =>
-  strategy === "generic" ? "compiled" : strategy
-
-/** @internal Test-only runtime strategy selection for a fresh machine. */
+/** @internal Test-only planner selection for a fresh local machine. */
 export const startWithRuntimeStrategyForTesting = (
   machine: Machine.Any,
-  strategy: ProcessRuntime.ProcessRuntimeStrategy,
+  strategy: LocalPlannerStrategy,
   ...args: ReadonlyArray<unknown>
 ): Effect.Effect<internalRuntimeProtocol.MachineRef<any, any, any, any>, any, any> =>
-  runtime.startProcessWithStrategyForTesting(
+  runtime.startProcess(
     strategyLogic(machine, strategy, { _tag: "Initial", args }),
-    runtimeStrategy(strategy),
     machine.id === undefined ? undefined : { id: machine.id }
   )
 
-/** @internal Test-only prepared startup strategy selection for a fresh machine. */
+/** @internal Test-only prepared startup planner selection for a fresh local machine. */
 export const prepareWithRuntimeStrategyForTesting = (
   machine: Machine.Any,
-  strategy: ProcessRuntime.ProcessRuntimeStrategy,
+  strategy: LocalPlannerStrategy,
   ...args: ReadonlyArray<unknown>
 ): Effect.Effect<internalRuntimeProtocol.PreparedProcess<any, any, any, any, any, any, any>, any, any> =>
-  runtime.prepareProcessWithStrategyForTesting(
+  runtime.prepareProcess(
     strategyLogic(machine, strategy, { _tag: "Initial", args }),
-    runtimeStrategy(strategy),
     machine.id === undefined ? undefined : { id: machine.id }
   )
 
-/** @internal Test-only runtime strategy selection for a resumed machine. */
+/** @internal Test-only planner selection for a resumed local machine. */
 export const resumeWithRuntimeStrategyForTesting = (
   machine: Machine.Any,
   snapshot: Machine.Snapshot<any>,
-  strategy: ProcessRuntime.ProcessRuntimeStrategy
+  strategy: LocalPlannerStrategy
 ): Effect.Effect<internalRuntimeProtocol.MachineRef<any, any, any, any>, any, any> =>
-  runtime.startProcessWithStrategyForTesting(
+  runtime.startProcess(
     strategyLogic(machine, strategy, { _tag: "Resume", snapshot }),
-    runtimeStrategy(strategy),
     machine.id === undefined ? undefined : { id: machine.id }
   )
 
-/** @internal Test-only runtime strategy selection for a prepared resumed machine. */
+/** @internal Test-only planner selection for a prepared resumed local machine. */
 export const prepareResumedWithRuntimeStrategyForTesting = (
   machine: Machine.Any,
   snapshot: Machine.Snapshot<any>,
-  strategy: ProcessRuntime.ProcessRuntimeStrategy
+  strategy: LocalPlannerStrategy
 ): Effect.Effect<internalRuntimeProtocol.PreparedProcess<any, any, any, any, any, any, any>, any, any> =>
-  runtime.prepareProcessWithStrategyForTesting(
+  runtime.prepareProcess(
     strategyLogic(machine, strategy, { _tag: "Resume", snapshot }),
-    runtimeStrategy(strategy),
     machine.id === undefined ? undefined : { id: machine.id }
   )
 

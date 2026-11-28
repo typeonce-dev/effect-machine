@@ -20,7 +20,7 @@ import type { Rpc } from "effect/rpc"
 import * as Schedule from "effect/Schedule"
 import type { Machine, MachineTarget } from "../../Machine.js"
 import type { Rejected } from "./clusterProtocol.js"
-import { StoppedError } from "./errors.js"
+import { type MachineSchemaDecodeError, StoppedError } from "./errors.js"
 
 /** @internal */
 export const TypeId = "~effect/cluster/ClusterMachine/Target"
@@ -40,7 +40,10 @@ export interface Protocol {
   /** Decodes an event as the client of the target does before it sends it. */
   readonly decode: (event: unknown) => Effect.Effect<unknown, Rejected>
 
-  /** Sends through the client of the target, from wherever `Sharding` is. */
+  /** Decodes an event for a waiting caller, failing with `MachineSchemaDecodeError` when refused. */
+  readonly decodeEvent: (event: unknown) => Effect.Effect<unknown, MachineSchemaDecodeError>
+
+  /** Sends a decoded event through the client of the target, from wherever `Sharding` is. */
   readonly send: (entityId: string, event: unknown) => Effect.Effect<void, Rejected | unknown, Sharding.Sharding>
 }
 
@@ -63,7 +66,7 @@ export class Target implements MachineTarget<any> {
     return `${this.entityType}/${this.entityId}`
   }
 
-  readonly send = (event: unknown): Effect.Effect<void, StoppedError> =>
+  readonly send = (event: unknown): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> =>
     Effect.flatMap(
       Effect.serviceOption(Sharding.Sharding),
       Option.match({
@@ -74,16 +77,17 @@ export class Target implements MachineTarget<any> {
             )
           ),
         onSome: (sharding) =>
-          this.protocol.send(this.entityId, event).pipe(
-            Effect.provideService(Sharding.Sharding, sharding),
-            // A runner that cannot take the request now takes it later.
-            Effect.retry({ while: (error) => !isRejected(error), schedule: Schedule.spaced("1 second") }),
-            Effect.catch((error) =>
-              isRejected(error) && error.reason === "MachineFailed"
-                ? Effect.fail(new StoppedError())
-                : Effect.die(error)
-            )
-          )
+          Effect.flatMap(this.protocol.decodeEvent(event), (decoded) =>
+            this.protocol.send(this.entityId, decoded).pipe(
+              Effect.provideService(Sharding.Sharding, sharding),
+              // A runner that cannot take the request now takes it later.
+              Effect.retry({ while: (error) => !isRejected(error), schedule: Schedule.spaced("1 second") }),
+              Effect.catch((error) =>
+                isRejected(error) && error.reason === "MachineFailed"
+                  ? Effect.fail(new StoppedError())
+                  : Effect.die(error)
+              )
+            ))
       })
     )
 }

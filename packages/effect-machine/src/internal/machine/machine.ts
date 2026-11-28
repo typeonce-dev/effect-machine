@@ -1104,7 +1104,7 @@ export const spawn = (logic: Logic<any, any, any, any, any, any>, options?: Spaw
 export const sendTo = (
   child: ChildAddress<never> | ChildMachine.Any,
   event: unknown
-): Effect.Effect<void, StoppedError, MachineRuntime | ChildMachineRuntime> =>
+): Effect.Effect<void, StoppedError | MachineSchemaDecodeError, MachineRuntime | ChildMachineRuntime> =>
   Child.isChildMachine(child)
     ? Effect.flatMap(ChildMachineRuntime, (runtime) => runtime.sendTo(child, event))
     : Effect.flatMap(MachineRuntime, (runtime) => runtime.sendTo(child, event))

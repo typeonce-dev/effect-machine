@@ -1,6 +1,6 @@
 import { assert, describe, expect, it } from "@effect/vitest"
 import { Effect } from "effect"
-import { compiledHost, genericHost } from "../internal/machine/support/conformanceHosts.js"
+import { indexedPlannerHost, referencePlannerHost } from "../internal/machine/support/conformanceHosts.js"
 import { differences } from "./differences.js"
 import { children } from "./scenarios/children.js"
 import { invocations } from "./scenarios/invocations.js"
@@ -13,7 +13,7 @@ import { clusterHost } from "./support/hosts/cluster.js"
 import { stepHost } from "./support/hosts/step.js"
 import { cellOf, check, checkEntry, renderMatrix } from "./support/suite.js"
 
-const hosts = [genericHost, compiledHost, atomHost, clusterHost, stepHost]
+const hosts = [referencePlannerHost, indexedPlannerHost, atomHost, clusterHost, stepHost]
 const scenarios = [...transitions, ...invocations, ...timers, ...restarts, ...children]
 
 describe("conformance of hosts", () => {
@@ -37,7 +37,7 @@ describe("conformance of hosts", () => {
 
   for (const difference of differences) {
     it(`registers what exists for ${difference.hosts.join(", ")}: ${difference.scenario}`, () =>
-      checkEntry(difference, hosts, scenarios, genericHost))
+      checkEntry(difference, hosts, scenarios, referencePlannerHost))
   }
 
   it.effect("refuses an entry for a host that does not differ, and an entry that says something else", () =>
@@ -45,16 +45,16 @@ describe("conformance of hosts", () => {
       const scenario = transitions.find(({ name }) => name === "moves between states and carries their data")!
       const entry: Difference = {
         kind: "Open",
-        hosts: [genericHost.name],
+        hosts: [referencePlannerHost.name],
         scenario: scenario.name,
         differs: "Nothing.",
         evidence: "None.",
         steps: { "send Close": { happens: [] } }
       }
-      const agrees = yield* Effect.exit(check(genericHost, scenario, { _tag: "Differs", difference: entry }))
+      const agrees = yield* Effect.exit(check(referencePlannerHost, scenario, { _tag: "Differs", difference: entry }))
       assert.match(String(agrees), /no longer differs/)
       const changed = { ...scenario, steps: scenario.steps.slice(1) }
-      const other = yield* Effect.exit(check(genericHost, changed, { _tag: "Differs", difference: entry }))
+      const other = yield* Effect.exit(check(referencePlannerHost, changed, { _tag: "Differs", difference: entry }))
       assert.match(String(other), /to deeply equal/)
     }))
 

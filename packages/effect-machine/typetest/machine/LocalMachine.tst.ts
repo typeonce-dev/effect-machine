@@ -105,7 +105,9 @@ describe("MachineRuntime", () => {
         Machine.MachineRuntime | Database
       >
     >()
-    expect(Machine.sendTo(Address, 1)).type.toBe<Effect.Effect<void, Machine.StoppedError, Machine.MachineRuntime>>()
+    expect(Machine.sendTo(Address, 1)).type.toBe<
+      Effect.Effect<void, Machine.StoppedError | Machine.MachineSchemaDecodeError, Machine.MachineRuntime>
+    >()
     expect(Machine.stopChild(Address)).type.toBe<Effect.Effect<void, never, Machine.MachineRuntime>>()
     expect(Machine.sendTo).type.not.toBeCallableWith(Address, "1")
   })

@@ -3,6 +3,7 @@
  *
  * @since 0.4.0
  */
+import * as Cause from "effect/Cause"
 import { ClusterSchema, Entity, EntityAddress, EntityId, MessageStorage, Sharding } from "effect/cluster"
 import type { Snowflake } from "effect/cluster"
 import type * as Duration from "effect/Duration"
@@ -26,7 +27,7 @@ import { CommitResult, Rejected, SendResult, Storage } from "./clusterProtocol.j
 import * as ClusterRead from "./clusterRead.js"
 import * as ClusterTarget from "./clusterTarget.js"
 import * as ClusterWake from "./clusterWake.js"
-import type { MachineSchemaDecodeError } from "./errors.js"
+import { MachineSchemaDecodeError } from "./errors.js"
 import { toImpl } from "./implementation.js"
 import * as Protocol from "./protocol.js"
 import type { EnsureExecutable } from "./readiness.js"
@@ -41,6 +42,30 @@ const invalidEvent = (error: MachineSchemaDecodeError): Rejected =>
       ? "The event does not match the protocol of the machine"
       : `The event ${error.event} does not match its schema`
   })
+
+/**
+ * Decodes an input event for a waiting caller (`MachineTarget.send` or
+ * `sendTo`), failing with `MachineSchemaDecodeError` when refused.
+ */
+const decodeInputEventError = (
+  machine: Machine.Machine.Any,
+  publicTags: ReadonlySet<PropertyKey>,
+  event: unknown
+): Effect.Effect<unknown, MachineSchemaDecodeError> =>
+  Protocol.decodeEvent(machine, event).pipe(
+    Effect.flatMap((decoded) =>
+      publicTags.has(decoded._tag)
+        ? Effect.succeed(decoded)
+        : Effect.fail(
+          new MachineSchemaDecodeError({
+            machineId: machine.id,
+            boundary: "event",
+            event: String(decoded._tag),
+            cause: Cause.die(new Error(`The event ${String(decoded._tag)} is not an input event`))
+          })
+        )
+    )
+  )
 
 /**
  * Decodes an event as `LocalMachine` does before it sends it, so that a client
@@ -341,12 +366,19 @@ const build = (
 
   type EntityClient = ReturnType<Effect.Success<typeof entity.client>>
 
+  const sendDecodedThroughClient = (
+    rpc: EntityClient,
+    decoded: unknown
+  ): Effect.Effect<void, Rejected | ClientError> =>
+    // The cast drops the encoding services of the event schemas, as the
+    // layer drops their decoding services.
+    (rpc.send(decoded as never) as Effect.Effect<typeof SendResult.Type, ClientError>).pipe(
+      Effect.flatMap((result) => result._tag === "Accepted" ? Effect.void : Effect.fail(result))
+    )
+
   const sendThroughClient = (rpc: EntityClient, event: unknown): Effect.Effect<void, Rejected | ClientError> =>
     decodeInputEvent(machine, publicTags, event).pipe(
-      // The cast drops the encoding services of the event schemas, as the
-      // layer drops their decoding services.
-      Effect.flatMap((decoded) => rpc.send(decoded as never) as Effect.Effect<typeof SendResult.Type, ClientError>),
-      Effect.flatMap((result) => result._tag === "Accepted" ? Effect.void : Effect.fail(result))
+      Effect.flatMap((decoded) => sendDecodedThroughClient(rpc, decoded))
     )
 
   const startThroughClient = (
@@ -368,8 +400,9 @@ const build = (
     definitionId,
     version: options.version,
     decode: (event) => decodeInputEvent(machine, publicTags, event),
+    decodeEvent: (event) => decodeInputEventError(machine, publicTags, event),
     send: (entityId, event) =>
-      Effect.flatMap(entity.client, (makeEntityClient) => sendThroughClient(makeEntityClient(entityId), event))
+      Effect.flatMap(entity.client, (makeEntityClient) => sendDecodedThroughClient(makeEntityClient(entityId), event))
   }
   const target = (entityId: string): ClusterTarget.Target => new ClusterTarget.Target(protocol, entityId)
 

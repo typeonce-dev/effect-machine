@@ -64,10 +64,10 @@ export const isSnapshotObservable = (value: unknown): value is SnapshotObservabl
   typeof value === "object" && value !== null && snapshotObserver in value
 
 /**
- * Delivery between the machines of one runtime. A public `send` rejects an
- * event that the schema of the machine refuses; a delivery takes it, and the
- * machine fails with that error when the event is planned, as a public event
- * that a command, a parent or a child sends always has.
+ * Delivery for transition commands and internal work reports inside one
+ * runtime. A caller-awaited `send` or `sendTo` rejects an event that the
+ * schema of the machine refuses; a delivery has no waiting caller, so the
+ * receiving machine fails with that error when the event is planned.
  *
  * @internal
  */
@@ -287,12 +287,13 @@ export interface ProcessEndpoint<in Event> {
   readonly sessionId: string
   readonly inspectionSubject?: Inspection.Subject | undefined
   readonly stop: Effect.Effect<void>
-  readonly send: (event: Event) => Effect.Effect<void, StoppedError>
+  readonly send: (event: Event) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   readonly sendInspected?: (
     event: Event,
     source: Inspection.Subject | undefined,
     causedBy: Inspection.Causation | undefined
-  ) => Effect.Effect<void, StoppedError>
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
+  readonly [deliverEvent]?: Deliverable[typeof deliverEvent]
   readonly [acknowledgedSend]?:
     | ((event: Event) => Effect.Effect<AcknowledgedDelivery<unknown>, unknown | StoppedError>)
     | undefined
@@ -301,7 +302,19 @@ export interface ProcessEndpoint<in Event> {
 export const isMachineTarget = (value: unknown): value is MachineTarget<unknown> =>
   typeof value === "object" && value !== null && "send" in value && typeof value.send === "function"
 
+/** Sends to a target for a waiting caller: a refused event is rejected and the target keeps running. */
 export const sendMachineTarget = (
+  target: MachineTarget<unknown>,
+  event: unknown,
+  source: Inspection.Subject | undefined,
+  causedBy: Inspection.Causation | undefined
+): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> =>
+  "inspectionSubject" in target && "sendInspected" in target && typeof target.sendInspected === "function"
+    ? target.sendInspected(event, source, causedBy)
+    : target.send(event)
+
+/** Delivers a transition command to a target without caller-side schema rejection. */
+export const deliverMachineTarget = (
   target: MachineTarget<unknown>,
   event: unknown,
   source: Inspection.Subject | undefined,
@@ -309,22 +322,32 @@ export const sendMachineTarget = (
 ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> =>
   deliverEvent in target
     ? (target as unknown as Deliverable)[deliverEvent](event, source, causedBy)
-    : "inspectionSubject" in target && "sendInspected" in target && typeof target.sendInspected === "function"
-    ? target.sendInspected(event, source, causedBy)
-    : target.send(event)
+    : sendMachineTarget(target, event, source, causedBy)
 
-/** Sends to an endpoint of this runtime, which delivers. */
+/** Sends to an endpoint for a waiting caller. */
 export const sendEndpoint = (
   endpoint: ProcessEndpoint<unknown>,
   event: unknown,
   source: Inspection.Subject | undefined,
   causedBy: Inspection.Causation | undefined
-): Effect.Effect<void, StoppedError> =>
+): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> =>
   endpoint.sendInspected === undefined ? endpoint.send(event) : endpoint.sendInspected(event, source, causedBy)
 
+/** Delivers an internal message or transition command to an endpoint of this runtime. */
+export const deliverToEndpoint = (
+  endpoint: ProcessEndpoint<unknown>,
+  event: unknown,
+  source: Inspection.Subject | undefined,
+  causedBy: Inspection.Causation | undefined
+): Effect.Effect<void, StoppedError> =>
+  endpoint[deliverEvent] !== undefined
+    ? endpoint[deliverEvent](event, source, causedBy)
+    : sendEndpoint(endpoint, event, source, causedBy) as Effect.Effect<void, StoppedError>
+
 /**
- * Delivers to a child, which this runtime started: a machine takes the
- * delivery, and other logic decodes nothing, so its `send` rejects nothing.
+ * Delivers a transition command to a child started by this runtime: a machine
+ * takes the delivery and fails when planning a refused event, and other logic
+ * decodes nothing.
  */
 const deliverToChild = (
   ref: MachineRef<any, any, any, any>,
@@ -340,16 +363,23 @@ export interface ProcessInitialContext<Event> {
   readonly self: ProcessEndpoint<Event>
   readonly parent: ProcessEndpoint<unknown> | undefined
   readonly spawn: ProcessSpawn<Event>
-  readonly sendParent: (event: unknown) => Effect.Effect<void, StoppedError>
   readonly emit: (event: unknown) => Effect.Effect<void>
   readonly sendTo: {
-    <TargetEvent>(target: ProcessEndpoint<TargetEvent>, event: TargetEvent): Effect.Effect<void, StoppedError>
+    <TargetEvent>(
+      target: ProcessEndpoint<TargetEvent>,
+      event: TargetEvent
+    ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
     <TargetEvent>(
       target: MachineTarget<TargetEvent>,
       event: TargetEvent
     ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
-    (child: ChildSelector, event: unknown): Effect.Effect<void, StoppedError>
+    (child: ChildSelector, event: unknown): Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   }
+  /** Delivers a transition command to a target or child without caller-side schema rejection. */
+  readonly deliverTo: (
+    target: MachineTarget<unknown> | ChildSelector,
+    event: unknown
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   readonly stopChild: (child: ChildSelector) => Effect.Effect<void>
   /** @internal */
   readonly failCause: (cause: Cause.Cause<unknown>) => Effect.Effect<void>
@@ -826,7 +856,6 @@ export interface StartInternalOptions {
   readonly skipStoppedOutcome?: boolean
   readonly parent?: ProcessEndpoint<unknown>
   readonly runtime: ProcessRuntime
-  readonly sendParent?: (event: unknown) => Effect.Effect<void, StoppedError>
   readonly origin?: Inspection.Origin
   readonly programInvocation?: {
     readonly id: string
@@ -892,6 +921,12 @@ export interface ChildRuntime {
     event: unknown,
     source?: Inspection.Subject,
     causedBy?: Inspection.Causation
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
+  readonly deliverTo: (
+    child: ChildSelector,
+    event: unknown,
+    source?: Inspection.Subject,
+    causedBy?: Inspection.Causation
   ) => Effect.Effect<void, StoppedError>
   readonly stop: (child: ChildSelector) => Effect.Effect<void>
   readonly owned: OwnedChildRuntime
@@ -901,7 +936,7 @@ export interface ChildRuntime {
  * Parent endpoint exposed to an owned invocation. Prototype getters and methods
  * keep each running child free of per-child parent endpoint closures.
  */
-class OwnedChildParent implements ProcessEndpoint<unknown> {
+class OwnedChildParent implements ProcessEndpoint<unknown>, Deliverable {
   startedChild: MachineRef<any, any, any, any> | undefined = undefined
 
   constructor(
@@ -936,7 +971,7 @@ class OwnedChildParent implements ProcessEndpoint<unknown> {
     unregisterChild(this.owner.registry, this.childId, this.token)
   }
 
-  send(event: unknown): Effect.Effect<void, StoppedError> {
+  send(event: unknown): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
     return this.isCurrent() ? this.owner.self.send(event) : Effect.void
   }
 
@@ -944,8 +979,16 @@ class OwnedChildParent implements ProcessEndpoint<unknown> {
     event: unknown,
     source: Inspection.Subject | undefined,
     causedBy: Inspection.Causation | undefined
-  ): Effect.Effect<void, StoppedError> {
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> {
     return this.isCurrent() ? sendEndpoint(this.owner.self, event, source, causedBy) : Effect.void
+  }
+
+  [deliverEvent](
+    event: unknown,
+    source: Inspection.Subject | undefined,
+    causedBy: Inspection.Causation | undefined
+  ): Effect.Effect<void, StoppedError> {
+    return this.isCurrent() ? deliverToEndpoint(this.owner.self, event, source, causedBy) : Effect.void
   }
 
   get [acknowledgedSend]():
@@ -1013,7 +1056,6 @@ class OwnedChildRuntimeImpl implements OwnedChildRuntime {
       const startOptions: { -readonly [K in keyof StartInternalOptions]: StartInternalOptions[K] } = {
         detached: true,
         id,
-        sendParent: (event) => parent.send(event),
         onOutcome: (outcome) => onOutcome(isCurrent, outcome, parent.startedChild?.sessionId),
         ...(onSnapshot === undefined
           ? undefined
@@ -1077,7 +1119,6 @@ class OwnedChildRuntimeImpl implements OwnedChildRuntime {
 }
 
 const noChildChanges = Stream.succeed(Option.none()).pipe(Stream.concat(Stream.never))
-export const noParentSend = (_event: unknown): Effect.Effect<void, StoppedError> => Effect.void
 export const noInspectInitial = (_paths: ReadonlyArray<string>, _microsteps?: ReadonlyArray<unknown>): void => {}
 export const noCausation = (): Inspection.Causation | undefined => undefined
 export const EmissionsClosed: unique symbol = Symbol("effect/Machine/EmissionsClosed")
@@ -1138,6 +1179,7 @@ export const childlessRuntime: ChildRuntime = {
   get: () => Effect.succeed(Option.none()),
   changes: () => noChildChanges,
   sendTo: () => Effect.void,
+  deliverTo: () => Effect.void,
   stop: () => Effect.void,
   owned: {
     spawn: () => Effect.die(new Error("Childless machine logic cannot spawn an owned process")),
@@ -1263,6 +1305,24 @@ export const makeChildRuntimeSync = (
   }
 
   const sendTo = (
+    child: ChildSelector,
+    event: unknown,
+    source?: Inspection.Subject,
+    causedBy?: Inspection.Causation
+  ): Effect.Effect<void, StoppedError | MachineSchemaDecodeError> => {
+    const id = typeof child === "string" ? child : child.id
+    return Effect.suspend(() => {
+      if (registry.closed) {
+        return Effect.void
+      }
+      const entry = registry.children.get(id)
+      return entry !== undefined && matchesChild(entry, child)
+        ? sendMachineTarget(entry.ref, event, source, causedBy)
+        : Effect.void
+    })
+  }
+
+  const deliverTo = (
     child: ChildSelector,
     event: unknown,
     source?: Inspection.Subject,
@@ -1404,6 +1464,7 @@ export const makeChildRuntimeSync = (
     get,
     changes,
     sendTo,
+    deliverTo,
     stop,
     owned: new OwnedChildRuntimeImpl(registry, self, runtime, services, sendAcknowledged)
   }

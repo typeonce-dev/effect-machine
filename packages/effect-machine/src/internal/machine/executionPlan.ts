@@ -1454,32 +1454,7 @@ export interface SelectedExecutionPlan {
   readonly plan: CompiledExecutionPlan
 }
 
-const selectExecutionPlan = (
-  machine: Machine.Any,
-  strategy: ExecutionPlanStrategy
-): SelectedExecutionPlan => {
-  if (strategy === "generic") {
-    return { strategy, plan: makeActiveExecutionPlan(machine) }
-  }
-  const indexed = compileIndexedExecutionDescriptor(machine)
-  if (indexed === undefined) {
-    if (strategy === "auto") {
-      return { strategy: "generic", plan: makeActiveExecutionPlan(machine) }
-    }
-    throw new Error(`Machine cannot compile the requested ${strategy} execution plan`)
-  }
-  const selected = indexed.flat ? "indexed-flat" : "indexed-hierarchical"
-  if (strategy !== "auto" && strategy !== selected) {
-    throw new Error(`Machine compiled ${selected}, not the requested ${strategy} execution plan`)
-  }
-  return { strategy: selected, plan: makeIndexedExecutionPlan(machine, indexed) }
-}
-
-/** @internal Test-only uncached strategy selection. */
-export const selectExecutionPlanForTesting = (
-  machine: Machine.Any,
-  strategy: ExecutionPlanStrategy
-): SelectedExecutionPlan => selectExecutionPlan(machine, strategy)
+const executionPlanStrategyCache = new WeakMap<CompiledExecutionPlan, Exclude<ExecutionPlanStrategy, "auto">>()
 
 /**
  * The reference execution plan of `machine`, which always plans on the generic
@@ -1494,6 +1469,7 @@ export const referenceExecutionPlan = (machine: Machine.Any): CompiledExecutionP
   }
   const reference = makeActiveExecutionPlan(machine)
   referenceExecutionPlanCache.set(machine, reference)
+  executionPlanStrategyCache.set(reference, "generic")
   return reference
 }
 
@@ -1506,6 +1482,28 @@ export const compileExecutionPlan = (machine: Machine.Any): CompiledExecutionPla
   const compiled = indexed === undefined
     ? referenceExecutionPlan(machine)
     : makeIndexedExecutionPlan(machine, indexed)
+  if (indexed !== undefined) {
+    executionPlanStrategyCache.set(compiled, indexed.flat ? "indexed-flat" : "indexed-hierarchical")
+  }
   executionPlanCache.set(machine, compiled)
   return compiled
+}
+
+/** @internal Test-only planner selection, delegating to the cached reference and compiled plans. */
+export const selectExecutionPlanForTesting = (
+  machine: Machine.Any,
+  strategy: ExecutionPlanStrategy
+): SelectedExecutionPlan => {
+  if (strategy === "generic") {
+    return { strategy, plan: referenceExecutionPlan(machine) }
+  }
+  const plan = compileExecutionPlan(machine)
+  const selected = executionPlanStrategyCache.get(plan) ?? "generic"
+  if (strategy !== "auto" && strategy !== selected) {
+    if (selected === "generic") {
+      throw new Error(`Machine cannot compile the requested ${strategy} execution plan`)
+    }
+    throw new Error(`Machine compiled ${selected}, not the requested ${strategy} execution plan`)
+  }
+  return { strategy: selected, plan }
 }

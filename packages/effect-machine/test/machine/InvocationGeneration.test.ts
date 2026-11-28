@@ -161,7 +161,7 @@ const isFence = (event: unknown) =>
   typeof event === "object" && event !== null && "_tag" in event && event._tag === "Fence"
 
 describe("queued invocation generations", () => {
-  for (const strategy of ["generic", "compiled"] as const) {
+  for (const strategy of ["reference", "indexed"] as const) {
     for (const reentry of ["reenter", "exit and enter", "retained"] as const) {
       for (const outcome of outcomes) {
         it.effect(
@@ -362,7 +362,7 @@ const queueBehindHold = Effect.fn(function*(options: {
 const Result = { fields: { result: Schema.Number } }
 
 describe("invocation generations at owner boundaries", () => {
-  for (const strategy of ["generic", "compiled"] as const) {
+  for (const strategy of ["reference", "indexed"] as const) {
     it.effect(`${strategy} keeps a parallel sibling's queued result when another region reenters`, () =>
       Effect.gen(function*() {
         const gate = yield* makeGate()

@@ -1,6 +1,6 @@
 /**
  * The pure form of a machine: what its next state is, and which work a host
- * starts and stops, for hosts written outside the local runtime.
+ * starts and stops, shared by every host that runs a machine.
  *
  * Every function is synchronous and returns a value. The host state holds the
  * execution state of the plan, the work that runs, and how many entries of
@@ -165,7 +165,10 @@ export interface Children {
     logic: AnyLogic,
     options: { readonly id?: string | undefined } | undefined
   ) => Effect.Effect<unknown, unknown, unknown>
-  readonly sendTo: (child: ChildSelector, event: unknown) => Effect.Effect<void, StoppedError>
+  readonly sendTo: (
+    child: ChildSelector,
+    event: unknown
+  ) => Effect.Effect<void, StoppedError | MachineSchemaDecodeError>
   readonly stop: (child: ChildSelector) => Effect.Effect<void>
 }
 
@@ -255,8 +258,8 @@ export class Planning extends PlanningBase {
     plan: ExecutionPlan.CompiledExecutionPlan,
     readonly self: MachineTarget<any>,
     readonly parent: MachineTarget<any> | undefined,
-    /** The children of the machine, or `undefined` for a host that owns them itself. */
-    children: Children | undefined,
+    /** The children of the machine, or `undefined` when the host supplies none. */
+    children: Children = refusedChildren,
     /**
      * Whether the host runs work inside the services of this machine already,
      * as the local runtime runs work in processes of the machine, so work is
@@ -265,7 +268,7 @@ export class Planning extends PlanningBase {
     readonly ambient = false
   ) {
     super(machine, plan)
-    this.children = children ?? (this as unknown as Children)
+    this.children = children
   }
 
   /** The services through which work acts on the children of this machine. */
@@ -628,6 +631,20 @@ export interface Kernel<O extends Ownership>
     input: ReadonlyArray<unknown>,
     retain?: boolean
   ) => Exit.Exit<Step<O>, unknown>
+  /**
+   * Starts a childless machine directly from `plan.initial`, returning its
+   * initial snapshot and completion without allocating a `Step` or `State`.
+   * Throws the same startup failure that `start` fails with. Present only when
+   * the machine invokes no work and `plan.initial` covers it.
+   */
+  readonly startSnapshot:
+    | ((
+      references: Configuration.PlanningMachineReferences,
+      input: ReadonlyArray<unknown>
+    ) =>
+      | { readonly state: Machine.Snapshot<any>; readonly done: false; readonly output: undefined }
+      | { readonly state: Machine.Snapshot<any>; readonly done: true; readonly output: unknown })
+    | undefined
   readonly resume: (
     planning: PlanningBase,
     snapshot: Machine.Snapshot<any>,
@@ -1063,6 +1080,29 @@ const build = <O extends Ownership>(
     )
   }
 
+  /** Builds the step of a childless machine for a planned macrostep. */
+  const childlessStep = (
+    state: State<O>,
+    planned: ExecutionPlan.ExecutionMacrostep,
+    commands: ReadonlyArray<Command>
+  ): Step<O> =>
+    planned.done
+      ? ended(
+        reached(state.planning, planned.next, undefined, undefined, state.runs),
+        empty,
+        Exit.succeed(planned.output),
+        { event: planned.event, microsteps: planned.microsteps, emitted: planned.emittedEvents, commands }
+      )
+      : new Step(
+        new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined),
+        planned.event,
+        planned.microsteps,
+        planned.emittedEvents,
+        commands,
+        empty,
+        empty
+      )
+
   /**
    * Plans one event on a state that runs `running`: a public event that `send`
    * decoded, or the invocation event of a result.
@@ -1095,24 +1135,7 @@ const build = <O extends Ownership>(
     }
     const commanded = planned.commands.length === 0 ? undefined : commandsOf(planned.commands, running)
     const commands = commanded === undefined ? empty : commanded.commands
-    if (invoking.size === 0) {
-      return planned.done
-        ? ended(
-          reached(state.planning, planned.next, undefined, undefined, state.runs),
-          empty,
-          Exit.succeed(planned.output),
-          { event: planned.event, microsteps: planned.microsteps, emitted: planned.emittedEvents, commands }
-        )
-        : new Step(
-          new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined),
-          planned.event,
-          planned.microsteps,
-          planned.emittedEvents,
-          commands,
-          empty,
-          empty
-        )
-    }
+    if (invoking.size === 0) return childlessStep(state, planned, commands)
     const changes = InvocationChanges.fromMicrosteps(planned.microsteps)
     const published: Published = {
       event: planned.event,
@@ -1217,6 +1240,20 @@ const build = <O extends Ownership>(
     )
   }
 
+  const startSnapshot: Kernel<O>["startSnapshot"] = invoking.size === 0 && plan.initial !== undefined
+    ? (references, input) => {
+      let planned: ReturnType<NonNullable<typeof plan.initial>>
+      try {
+        planned = plan.initial!(input, references)
+      } catch (error) {
+        throw toStartupFailure(error)
+      }
+      return planned.done
+        ? { state: planned.state, done: true, output: planned.output }
+        : { state: planned.state, done: false, output: undefined }
+    }
+    : undefined
+
   const fromSnapshot: Kernel<O>["fromSnapshot"] = (planning, snapshot) => {
     if (invoking.size > 0) throw new Error("A machine that invokes work runs its work in its state")
     return new State<O>(planning, undefined, undefined, snapshot, empty, 0, undefined)
@@ -1261,22 +1298,7 @@ const build = <O extends Ownership>(
     }
     state.handOverNeverReuse()
     const commands = planned.commands.length === 0 ? empty : commandsOf(planned.commands, empty).commands
-    return planned.done
-      ? ended(
-        reached(state.planning, planned.next, undefined, undefined, state.runs),
-        empty,
-        Exit.succeed(planned.output),
-        { event: planned.event, microsteps: planned.microsteps, emitted: planned.emittedEvents, commands }
-      )
-      : new Step(
-        new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined),
-        planned.event,
-        planned.microsteps,
-        planned.emittedEvents,
-        commands,
-        empty,
-        empty
-      )
+    return childlessStep(state, planned, commands)
   }
 
   const move = (
@@ -1284,46 +1306,8 @@ const build = <O extends Ownership>(
     event: Machine.EventOf<any>
   ): Machine.Snapshot<any> | Step<O> | undefined => {
     if (state.exit !== undefined) return undefined
-    if (invoking.size > 0) {
-      const step = advance(state, state.running, event, false)
-      return step.state === state && !step.planned && step.exit === undefined ? undefined : step
-    }
-    let planned: ExecutionPlan.ExecutionMacrostep
-    try {
-      planned = plan.planDecoded(state.execution, event, ownership, false, state.planning)
-    } catch (error) {
-      return ended(endedFrom(state), empty, exitOfThrow(error), { ...nothing, event })
-    }
-    if (planned.microsteps.length === 0) return undefined
-    if (!planned.done && planned.commands.length === 0 && planned.emittedEvents.length === 0) {
-      const snapshot = plan.snapshot(planned.next)
-      return new Step(
-        new State<O>(state.planning, planned.next, undefined, snapshot, empty, state.runs, undefined),
-        planned.event,
-        planned.microsteps,
-        empty,
-        empty,
-        empty,
-        empty
-      )
-    }
-    const commands = planned.commands.length === 0 ? empty : commandsOf(planned.commands, empty).commands
-    return planned.done
-      ? ended(
-        reached(state.planning, planned.next, undefined, undefined, state.runs),
-        empty,
-        Exit.succeed(planned.output),
-        { event: planned.event, microsteps: planned.microsteps, emitted: planned.emittedEvents, commands }
-      )
-      : new Step(
-        new State<O>(state.planning, planned.next, undefined, undefined, empty, state.runs, undefined),
-        planned.event,
-        planned.microsteps,
-        planned.emittedEvents,
-        commands,
-        empty,
-        empty
-      )
+    const step = advance(state, state.running, event, false)
+    return step.state === state && !step.planned && step.exit === undefined ? undefined : step
   }
 
   const settle = (state: State<O>, work: Work, exit: Exit.Exit<unknown, unknown>, retain = true): Step<O> => {
@@ -1392,6 +1376,7 @@ const build = <O extends Ownership>(
     return {
       plan,
       start,
+      startSnapshot,
       fromSnapshot,
       rest: (state) => state.resting(),
       send,
@@ -1413,6 +1398,7 @@ const build = <O extends Ownership>(
   return {
     plan,
     start,
+    startSnapshot,
     fromSnapshot,
     rest: (state) => state.restInPlace(),
     send: (state, event) => {

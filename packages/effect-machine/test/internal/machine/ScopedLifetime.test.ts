@@ -2,7 +2,6 @@ import { assert, describe, it } from "@effect/vitest"
 import { Effect, Ref, Stream } from "effect"
 import { Machine } from "../../../src/index.js"
 import * as Process from "../../../src/internal/machine/process.js"
-import type * as Runtime from "../../../src/internal/machine/runtime.js"
 
 const makeWatcher = (released: Ref.Ref<boolean>) =>
   Machine.make({
@@ -14,7 +13,7 @@ const makeWatcher = (released: Ref.Ref<boolean>) =>
     states: { Watching: { invoke: { src: "watch", onDone: { stay: true } } } }
   })
 
-const strategies: ReadonlyArray<Runtime.ProcessRuntimeStrategy> = ["generic", "compiled"]
+const strategies: ReadonlyArray<Process.LocalPlannerStrategy> = ["reference", "indexed"]
 
 describe("Machine scoped lifetime strategies", () => {
   for (const strategy of strategies) {
