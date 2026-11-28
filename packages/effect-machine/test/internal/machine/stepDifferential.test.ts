@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest"
 import { Cause, Duration, Effect, Exit, Schema, Stream } from "effect"
 import { Machine } from "../../../src/index.js"
 import * as ExecutionPlan from "../../../src/internal/machine/executionPlan.js"
+import * as Protocol from "../../../src/internal/machine/protocol.js"
 import * as Step from "../../../src/internal/machine/step.js"
 import { children } from "../../conformance/scenarios/children.js"
 import { invocations } from "../../conformance/scenarios/invocations.js"
@@ -320,6 +321,194 @@ describe("Machine.toStep planner and ownership", () => {
       assert.strictEqual(stopped.state, done.state)
       assert.strictEqual(step.stop(stopped.state).state, done.state)
     })
+
+    it("moves a state as its step would across every planner and ownership", () => {
+      const plansOf = (machine: Machine.Machine.Any) => [
+        ExecutionPlan.compileExecutionPlan(machine),
+        ExecutionPlan.referenceExecutionPlan(machine)
+      ]
+      const compareMove = (
+        machine: Machine.Machine.Any,
+        events: ReadonlyArray<unknown>,
+        childless: boolean
+      ) => {
+        const decoded = (event: unknown) => Protocol.decodeEventSync(machine, event)
+        for (const plan of plansOf(machine)) {
+          for (const ownership of ["Owned", "Persistent"] as const) {
+            const kernel = Step.kernel(machine, ownership, plan)
+            const planning = () => new Step.Planning(machine, kernel.plan, self, undefined, undefined)
+            let state = success(kernel.start(planning(), [], false)).state
+            let stepped = success(kernel.start(planning(), [], false)).state
+            for (const event of events) {
+              const previousSnapshot = ownership === "Persistent" ? structuredClone(state.snapshot) : undefined
+              const result = kernel.move(state, decoded(event))
+              const step = kernel.sendDecoded(stepped, decoded(event), false)
+              if (!step.planned) {
+                assert.strictEqual(result, undefined)
+              } else if (result instanceof Step.Step) {
+                assert.deepStrictEqual(result.snapshot, step.snapshot)
+                assert.deepStrictEqual(result.commands, step.commands)
+                assert.deepStrictEqual(result.emitted, step.emitted)
+                assert.strictEqual(result.stop.length, step.stop.length)
+                assert.strictEqual(result.start.length, step.start.length)
+                assert.strictEqual(result.running.length, step.running.length)
+                assert.strictEqual(result.exit === undefined, step.exit === undefined)
+                if (result.exit !== undefined && step.exit !== undefined) {
+                  assert.strictEqual(Exit.isSuccess(result.exit), Exit.isSuccess(step.exit))
+                  if (Exit.isSuccess(result.exit) && Exit.isSuccess(step.exit)) {
+                    assert.deepStrictEqual(result.exit.value, step.exit.value)
+                  }
+                }
+                if (ownership === "Persistent") {
+                  assert.deepStrictEqual(state.snapshot, previousSnapshot)
+                }
+                state = result.state
+              } else {
+                // Only childless owned steps return a snapshot directly without allocating a Step.
+                assert.strictEqual(ownership, "Owned")
+                assert.strictEqual(childless, true)
+                assert.strictEqual(step.commands.length, 0)
+                assert.strictEqual(step.emitted.length, 0)
+                assert.strictEqual(step.exit, undefined)
+                assert.deepStrictEqual(result, step.snapshot)
+                assert.deepStrictEqual(state.snapshot, step.snapshot)
+              }
+              stepped = step.state
+            }
+          }
+        }
+      }
+
+      // Flat indexed + reference, Owned + Persistent: in-place updates, raised events, no-op, reentry, completion.
+      compareMove(
+        Counter,
+        [{ _tag: "Increment" }, { _tag: "Twice" }, { _tag: "Same" }, { _tag: "Again" }, { _tag: "Finish" }, {
+          _tag: "Increment"
+        }],
+        true
+      )
+      // Hierarchical parallel + reference, Owned + Persistent: simultaneous transitions, raised events, completion.
+      compareMove(Regions, [{ _tag: "Tick" }, { _tag: "Both" }, { _tag: "Tick" }, { _tag: "Finish" }], true)
+      // Invoking machine + reference, Owned + Persistent: entering/exiting/reentering invoking states.
+      compareMove(Worker, [{ _tag: "Start" }, { _tag: "Bump" }, { _tag: "Cancel" }], false)
+
+      // Handover and throw-rollback invariants on Owned move for both planners.
+      const decodedCounter = (event: unknown) => Protocol.decodeEventSync(Counter, event)
+      for (const plan of plansOf(Counter)) {
+        const kernel = Step.kernel(Counter, "Owned", plan)
+        const planning = () => new Step.Planning(Counter, kernel.plan, self, undefined, undefined)
+        const state = success(kernel.start(planning(), [], false)).state
+        assert.notInstanceOf(kernel.move(state, decodedCounter({ _tag: "Increment" })), Step.Step)
+        const finished = kernel.move(state, decodedCounter({ _tag: "Finish" }))
+        assert.instanceOf(finished, Step.Step)
+        assert.throws(() => kernel.move(state, decodedCounter({ _tag: "Increment" })), /never reuse an owned state/)
+        const failing = success(kernel.start(planning(), [], false)).state
+        kernel.move(failing, decodedCounter({ _tag: "Increment" }))
+        const failed = kernel.move(failing, decodedCounter({ _tag: "Overflow" }))
+        assert.instanceOf(failed, Step.Step)
+        assert.ok(Exit.isFailure((failed as Step.Step<"Owned">).exit!))
+        assert.strictEqual(((failed as Step.Step<"Owned">).snapshot as any).state.value.value, 1)
+      }
+    })
+
+    it("matches retain: false and rest/fromSnapshot across every planner and ownership", () => {
+      for (const machine of [Counter, Regions, Worker]) {
+        const plans = [ExecutionPlan.compileExecutionPlan(machine), ExecutionPlan.referenceExecutionPlan(machine)]
+        const events = machine === Counter
+          ? [{ _tag: "Increment" }, { _tag: "Twice" }, { _tag: "Same" }, { _tag: "Again" }, { _tag: "Finish" }]
+          : machine === Regions
+          ? [{ _tag: "Tick" }, { _tag: "Both" }, { _tag: "Finish" }]
+          : [{ _tag: "Start" }, { _tag: "Bump" }, { _tag: "Cancel" }]
+        const decoded = (event: unknown) => Protocol.decodeEventSync(machine, event)
+        for (const plan of plans) {
+          for (const ownership of ["Owned", "Persistent"] as const) {
+            const kernel = Step.kernel(machine, ownership, plan)
+            const planning = () => new Step.Planning(machine, kernel.plan, self, undefined, undefined)
+            const retainedStart = success(kernel.start(planning(), [], true))
+            const unretainedStart = success(kernel.start(planning(), [], false))
+            assert.deepStrictEqual(unretainedStart.snapshot, retainedStart.snapshot)
+            assert.deepStrictEqual(unretainedStart.entered, retainedStart.entered)
+            assert.deepStrictEqual(unretainedStart.exited, retainedStart.exited)
+            assert.strictEqual(unretainedStart.start.length, retainedStart.start.length)
+            let retainedState = retainedStart.state
+            let unretainedState = kernel.rest(unretainedStart.state)
+            if (machine !== Worker) {
+              unretainedState = kernel.fromSnapshot(planning(), unretainedState.snapshot)
+            }
+            for (const event of events) {
+              const retainedStep = kernel.sendDecoded(retainedState, decoded(event), true)
+              const unretainedStep = kernel.sendDecoded(unretainedState, decoded(event), false)
+              assert.deepStrictEqual(unretainedStep.snapshot, retainedStep.snapshot)
+              assert.deepStrictEqual(unretainedStep.exited, retainedStep.exited)
+              assert.deepStrictEqual(unretainedStep.entered, retainedStep.entered)
+              assert.deepStrictEqual(unretainedStep.commands, retainedStep.commands)
+              assert.deepStrictEqual(unretainedStep.emitted, retainedStep.emitted)
+              assert.strictEqual(unretainedStep.planned, retainedStep.planned)
+              assert.strictEqual(unretainedStep.stop.length, retainedStep.stop.length)
+              assert.strictEqual(unretainedStep.start.length, retainedStep.start.length)
+              assert.strictEqual(unretainedStep.exit === undefined, retainedStep.exit === undefined)
+              retainedState = retainedStep.state
+              unretainedState = kernel.rest(unretainedStep.state)
+            }
+          }
+        }
+      }
+    })
+
+    it.effect("matches ambient: true and ambient: false across every planner and ownership", () =>
+      Effect.gen(function*() {
+        const calls: Array<string> = []
+        const children: Step.Children = {
+          spawn: () => Effect.die("unused"),
+          spawnLogic: () => Effect.die("unused"),
+          sendTo: (child, event) =>
+            Effect.sync(() => {
+              calls.push(`sendTo:${typeof child === "string" ? child : child.id}:${JSON.stringify(event)}`)
+            }),
+          stop: (child) =>
+            Effect.sync(() => {
+              calls.push(`stop:${typeof child === "string" ? child : child.id}`)
+            })
+        }
+        const WorkerAddr = Machine.childAddress("worker")
+        const hostMachine = Machine.make({
+          root: Machine.state({ states: { Active: {} } }),
+          events: Machine.events({}),
+          effects: {
+            act: Effect.andThen(Machine.stopChild(WorkerAddr), Effect.succeed("ok"))
+          }
+        }).handle({
+          initial: { target: "Active" },
+          states: { Active: { invoke: { src: "act", onDone: { stay: true } } } }
+        })
+        for (
+          const plan of [
+            ExecutionPlan.compileExecutionPlan(hostMachine),
+            ExecutionPlan.referenceExecutionPlan(hostMachine)
+          ]
+        ) {
+          for (const ownership of ["Owned", "Persistent"] as const) {
+            const kernel = Step.kernel(hostMachine, ownership, plan)
+            const provided = new Step.Planning(hostMachine, kernel.plan, self, undefined, children, false)
+            const ambient = new Step.Planning(hostMachine, kernel.plan, self, undefined, children, true)
+            const providedWork = success(kernel.start(provided, [], false)).start[0]!
+            const ambientWork = success(kernel.start(ambient, [], false)).start[0]!
+            assert.strictEqual(providedWork._tag, "Effect")
+            assert.strictEqual(ambientWork._tag, "Effect")
+            if (providedWork._tag !== "Effect" || ambientWork._tag !== "Effect") continue
+            calls.length = 0
+            const providedResult = yield* success(providedWork.effect()) as Effect.Effect<string>
+            const providedCalls = calls.slice()
+            calls.length = 0
+            const ambientResult = yield* Effect.provide(
+              success(ambientWork.effect()) as Effect.Effect<string>,
+              provided.services
+            )
+            assert.strictEqual(ambientResult, providedResult)
+            assert.deepStrictEqual(calls, providedCalls)
+          }
+        }
+      }))
 
     it("are not the states of the persistent step functions", () => {
       const owned: Step.OwnedMachineStep = counter()

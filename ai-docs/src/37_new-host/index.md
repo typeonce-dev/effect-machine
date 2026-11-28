@@ -32,14 +32,18 @@ The options are what the machine needs of its host:
   them, every operation on children fails the machine with `ProcessLocalError`.
 
 A host carries out each `Step` in this order: carry out `commands`, interrupt
-`stop`, publish `snapshot`, deliver `emitted`, then start `start`. Pass
-`step.state` to the next call.
+`stop`, publish `snapshot`, deliver `emitted`, start `start`, then interrupt
+`stopAfter`. Pass `step.state` to the next call.
 
 - A failed `Exit` from `send`, `start`, or `resume` means nothing happened. An
   event is rejected because its schema refused it or because the machine has
   ended, and the state you passed still holds.
-- A machine that fails or ends still returns a `Step`. Its `exit` is set, and its
-  `stop` lists every piece of work that still runs.
+- A machine that fails or ends still returns a `Step`. Its `exit` is set: when
+  it reaches a final state, `stop` lists the work of exited states (interrupted
+  before `snapshot` and `emitted`) and `stopAfter` lists the remaining work of
+  states that stayed active (interrupted after `emitted`, latest first); when it
+  fails or is stopped by its owner, `stop` lists every piece of work that still
+  runs and `stopAfter` is empty.
 - `commands` are `Send` (call `target.send(event)`), `SendToChild`, and
   `StopChild`. A command to a child names the running `Logic` or child machine
   it selects as `work`. A stopped one no longer runs, and reports nothing. With
@@ -53,9 +57,9 @@ most once and returns an `Exit`:
 
 - `Effect`: `work.effect()`, then run it and settle its `Exit`.
 - `Timer`: `work.duration()` holds how long to wait, then settle with
-  `Exit.void`. When the input names no duration, the inner `Exit` fails: settle
-  with it at once, as a timer of zero duration ends. `work.effect()` is the same
-  timer as an Effect, for a host whose timers wait on fibers.
+  `Exit.void`. It fails, like every accessor, when the timer cannot start,
+  also when its input names no duration. `work.effect()` is the same timer as
+  an Effect, for a host whose timers wait on fibers.
 - `Stream`: `work.stream()`. Report each element with `element`, pull the next
   element after that step, and settle with the end of the stream.
 - `Logic`: `work.logic()`. Run `initial` and `run` with contexts of the host,

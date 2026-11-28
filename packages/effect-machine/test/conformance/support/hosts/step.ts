@@ -198,7 +198,7 @@ export const stepHost: Host = {
     const refOf = (
       id: string,
       sessionId: string,
-      send: (event: unknown) => Effect.Effect<void, Machine.StoppedError>,
+      send: (event: unknown) => Effect.Effect<void, Machine.StoppedError | Machine.MachineSchemaDecodeError>,
       stop: Effect.Effect<void>,
       snapshot: () => unknown,
       done: Deferred.Deferred<unknown, unknown>
@@ -339,14 +339,16 @@ export const stepHost: Host = {
           id: owner.self.id,
           sessionId: owner.self.sessionId,
           stop: notOffered("stop of an owner by its process logic"),
-          send: (event) => !stopped && owned.current() ? owner.self.send(event) : Effect.void
+          send: (event) => !stopped && owned.current() ? Effect.orDie(owner.self.send(event)) : Effect.void
         }
         const initialContext: Machine.Logic.InitialContext<unknown> = {
           self: endpoint,
           parent,
           spawn: () => notOffered("children of process logic"),
-          sendTo: (target: Machine.MachineTarget<unknown> | string, event: unknown) =>
-            typeof target === "string" ? notOffered("children of process logic") : target.send(event),
+          sendTo: ((target: Machine.MachineTarget<unknown> | string, event: unknown) =>
+            typeof target === "string"
+              ? notOffered("children of process logic")
+              : target.send(event)) as Machine.Logic.InitialContext<unknown>["sendTo"],
           stopChild: () => notOffered("children of process logic")
         }
         const setState = (next: unknown) =>
@@ -435,6 +437,12 @@ export const stepHost: Host = {
           if (runner.state !== done.state) break
           yield* startWork(runner, work)
         }
+        if (done.stopAfter.length > 0) {
+          yield* Effect.all(done.stopAfter.map((work) => stopWork(runner, work)), {
+            concurrency: "unbounded",
+            discard: true
+          })
+        }
         if (done.exit !== undefined) {
           const spawned = Array.from(runner.spawned.values())
           runner.spawned.clear()
@@ -505,10 +513,7 @@ export const stepHost: Host = {
         case "Timer": {
           const duration = work.duration()
           if (Exit.isFailure(duration)) return cannotStart(runner, work, duration)
-          const wait = duration.value
-          // A duration that its input does not name ends the timer at once, as one of zero duration does.
-          if (Exit.isFailure(wait)) return fork(runner, work, wait)
-          const millis = Duration.toMillis(wait.value)
+          const millis = Duration.toMillis(duration.value)
           if (millis <= 0) return fork(runner, work, Effect.void)
           return Effect.sync(() => {
             runner.running.set(work, { stopped: false })

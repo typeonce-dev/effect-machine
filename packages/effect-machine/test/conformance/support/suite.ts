@@ -171,6 +171,13 @@ const runScenario = Effect.fnUntraced(function*(
     const held = instance === undefined ? "Unknown" : current === undefined ? "None" : normalize(current)
     starts.push({ label: `start ${label}`, held })
   }
+  fixture.hostState = () => {
+    const current = instance?.current()
+    return {
+      state: current === undefined ? undefined : Object.keys(normalize(current)).join(","),
+      emitted: instance?.emitted.length ?? 0
+    }
+  }
 
   const sent: Array<Fiber.Fiber<Answer>> = []
   const pending = () => sent.some((fiber) => fiber.pollUnsafe() === undefined)

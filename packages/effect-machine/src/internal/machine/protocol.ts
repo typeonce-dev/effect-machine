@@ -25,6 +25,8 @@ interface MachineProtocolSchemas {
   readonly emit: Schema.Top
   readonly eventConstructors: ReadonlySet<object>
   readonly emissionConstructors: ReadonlySet<object>
+  eventResultDecoder?: BoundaryResultDecoder
+  emitResultDecoder?: BoundaryResultDecoder
 }
 
 interface EventProtocolDefinition {
@@ -209,7 +211,10 @@ const makeEventConstruction = (
 }
 
 const isEventConstruction = (value: unknown): value is EventConstruction =>
-  typeof value === "object" && value !== null && eventConstructionDefinitions.has(value)
+  typeof value === "object" &&
+  value !== null &&
+  (value as { readonly [EventConstructionTypeId]?: unknown })[EventConstructionTypeId] === EventConstructionTypeId &&
+  eventConstructionDefinitions.has(value)
 
 const eventConstructors = (
   kind: Machine.EventProtocolKind,
@@ -469,21 +474,53 @@ export const decodeEvent = <const Events extends ReadonlyArray<Machine.TaggedSch
   )
 }
 
+const decodeEventWith = (
+  machine: Machine.Any,
+  protocol: MachineProtocolSchemas,
+  decoder: BoundaryResultDecoder,
+  event: unknown
+): unknown => {
+  if (isEventConstruction(event)) {
+    return decodeEventConstructionSync(machine, protocol, event, "event")
+  }
+  const decoded = decoder(event)
+  if (Result.isFailure(decoded)) {
+    const eventName = getEventName(event)
+    throw new MachineSchemaDecodeError({
+      machineId: machine.id,
+      boundary: "event",
+      cause: decoded.failure,
+      ...(eventName === undefined ? {} : { event: eventName })
+    })
+  }
+  return decoded.success
+}
+
+export const makeEventDecoderSync = (
+  machine: Machine.Any
+): (event: unknown) => Machine.EventOf<any> => {
+  const protocol = getProtocolSchemas(machine)
+  let decoder = protocol.eventResultDecoder
+  return (event: unknown) =>
+    decodeEventWith(
+      machine,
+      protocol,
+      decoder ??= protocol.eventResultDecoder ??= getBoundaryResultDecoder(protocol.event),
+      event
+    ) as Machine.EventOf<any>
+}
+
 export const decodeEventSync = <const Events extends ReadonlyArray<Machine.TaggedSchema>>(
   machine: Machine.Any,
   event: unknown
 ): Machine.EventOf<Events> => {
   const protocol = getProtocolSchemas(machine)
-  if (isEventConstruction(event)) {
-    return decodeEventConstructionSync(machine, protocol, event, "event") as Machine.EventOf<Events>
-  }
-  const eventName = getEventName(event)
-  return decodeBoundarySync<Machine.EventOf<Events>>(
+  return decodeEventWith(
     machine,
-    protocol.event,
-    event,
-    eventName === undefined ? { boundary: "event" } : { boundary: "event", event: eventName }
-  )
+    protocol,
+    protocol.eventResultDecoder ??= getBoundaryResultDecoder(protocol.event),
+    event
+  ) as Machine.EventOf<Events>
 }
 
 export const decodeEmit = <const Emits extends ReadonlyArray<Machine.TaggedSchema>>(
@@ -514,13 +551,17 @@ export const decodeEmitSync = <const Emits extends ReadonlyArray<Machine.TaggedS
   if (isEventConstruction(event)) {
     return decodeEventConstructionSync(machine, protocol, event, "emission") as Machine.EmittedEventOf<Emits>
   }
-  const eventName = getEventName(event)
-  return decodeBoundarySync<Machine.EmittedEventOf<Emits>>(
-    machine,
-    protocol.emit,
-    event,
-    eventName === undefined ? { boundary: "emission" } : { boundary: "emission", event: eventName }
-  )
+  const decoded = (protocol.emitResultDecoder ??= getBoundaryResultDecoder(protocol.emit))(event)
+  if (Result.isFailure(decoded)) {
+    const eventName = getEventName(event)
+    throw new MachineSchemaDecodeError({
+      machineId: machine.id,
+      boundary: "emission",
+      cause: decoded.failure,
+      ...(eventName === undefined ? {} : { event: eventName })
+    })
+  }
+  return decoded.success as Machine.EmittedEventOf<Emits>
 }
 
 export const decodeInputSync = <Input extends Schema.Top>(
@@ -552,10 +593,20 @@ export const decodeStateValueSync = (
   node: Machine.StateNode,
   value: unknown
 ): unknown => {
+  const schema = getStateNodeSchema(node)
   if (!isStateInput(value)) {
-    return decodeBoundarySync(machine, getStateNodeSchema(node), value, { boundary: "state", state: node.path })
+    const decoded = getBoundaryResultDecoder(schema)(value)
+    if (Result.isFailure(decoded)) {
+      throw new MachineSchemaDecodeError({
+        machineId: machine.id,
+        boundary: "state",
+        state: node.path,
+        cause: decoded.failure
+      })
+    }
+    return decoded.success
   }
-  return makeBoundarySync(machine, getStateNodeSchema(node), value.input, {
+  return makeBoundarySync(machine, schema, value.input, {
     boundary: "state",
     state: node.path
   })

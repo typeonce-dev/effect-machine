@@ -15,7 +15,6 @@ export type ChildEntry =
     readonly _tag: "Starting"
     readonly token: symbol
     readonly ownerKey?: string
-    readonly ownerPath?: string
     ownerActive?: boolean
   }
   | {
@@ -24,7 +23,6 @@ export type ChildEntry =
     readonly descriptor: ChildDescriptor | undefined
     readonly ref: MachineRef<any, any, any, any>
     readonly ownerKey?: string
-    readonly ownerPath?: string
     ownerActive?: boolean
   }
 
@@ -132,7 +130,7 @@ export const registerChild = (
   if (registry.closed || entry === undefined || entry._tag !== "Starting" || entry.token !== token) {
     return false
   }
-  registry.children.delete(key)
+  if (registry.children.size > 1) registry.children.delete(key)
   const started: ChildEntry = entry.ownerKey === undefined
     ? { _tag: "Started", token, descriptor, ref }
     : {
@@ -141,7 +139,6 @@ export const registerChild = (
       descriptor,
       ref,
       ownerKey: entry.ownerKey,
-      ownerPath: entry.ownerPath!,
       ownerActive: entry.ownerActive === true
     }
   registry.children.set(key, started)

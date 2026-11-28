@@ -9,6 +9,7 @@ const dataOf = (step: Machine.MachineStep.Step<any>) => ({
   commands: step.commands,
   stop: step.stop.map(keyOf),
   start: step.start.map(keyOf),
+  stopAfter: step.stopAfter.map(keyOf),
   exit: step.exit
 })
 
@@ -131,7 +132,7 @@ describe("Machine.toStep", () => {
     const waiting = success(step.send(success(step.start()).state, Events.Wait()))
     const timer = only(waiting.start)
     if (timer._tag !== "Timer") throw new Error(`Unexpected ${timer._tag}`)
-    assert.deepStrictEqual(timer.duration(), Exit.succeed(Exit.succeed(Duration.seconds(90))))
+    assert.deepStrictEqual(timer.duration(), Exit.succeed(Duration.seconds(90)))
     assert.strictEqual(leafOf(step.settle(waiting.state, timer, Exit.void)), "TimedOut")
   })
 
@@ -163,7 +164,8 @@ describe("Machine.toStep", () => {
         emitted: [],
         commands: [],
         stop: [],
-        start: []
+        start: [],
+        stopAfter: []
       })
     })
   })
@@ -351,8 +353,41 @@ describe("Machine.toStep", () => {
     const loading = success(step.send(success(step.start()).state, Events.Load({ id: "a" })))
     const stopped = step.stop(loading.state)
     assert.deepStrictEqual(stopped.stop.map(keyOf), loading.start.map(keyOf))
+    assert.deepStrictEqual(stopped.stopAfter, [])
     assert.deepStrictEqual(stopped.exit, Exit.fail(new Machine.StoppedError()))
     assert.strictEqual(step.stop(stopped.state).state, stopped.state)
+  })
+
+  it("splits exited and remaining work into stop and stopAfter when reaching a final state", () => {
+    const ending = Machine.make({
+      root: Machine.state({
+        states: {
+          Open: {},
+          Closed: { type: "final", output: Schema.String }
+        }
+      }),
+      events: Machine.events({ Finish: {} }),
+      effects: { first: Effect.void, second: Effect.void, open: Effect.void }
+    }).handle({
+      invoke: [
+        { src: "first", onDone: { stay: true } },
+        { src: "second", onDone: { stay: true } }
+      ],
+      initial: { target: "Open" },
+      on: { Finish: { target: "Closed" } },
+      states: {
+        Open: { invoke: { src: "open", onDone: { stay: true } } },
+        Closed: { output: () => "closed" }
+      }
+    })
+    const steps = Machine.toStep(ending, { self })
+    const started = success(steps.start())
+    assert.deepStrictEqual(started.start.map(({ id }) => id), ["first", "second", "open"])
+    const finished = success(steps.send(started.state, { _tag: "Finish" }))
+    assert.deepStrictEqual(finished.stop.map(({ id }) => id), ["open"])
+    assert.deepStrictEqual(finished.stopAfter.map(({ id }) => id), ["second", "first"])
+    assert.deepStrictEqual(finished.running, [])
+    assert.deepStrictEqual(finished.exit, Exit.succeed("closed"))
   })
 
   describe("streams", () => {
